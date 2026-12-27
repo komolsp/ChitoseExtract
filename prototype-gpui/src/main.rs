@@ -10,6 +10,8 @@ mod settings;
 mod shell_menu;
 mod status_gif;
 
+const APP_VERSION: &str = "2.0";
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1786,7 +1788,7 @@ fn main() {
             gpui_kit::open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
-                        title: Some("千岁解压 · ChitoseExtract 2.0".into()),
+                        title: Some(format!("千岁解压 · ChitoseExtract {APP_VERSION}").into()),
                         ..Default::default()
                     }),
                     window_bounds: Some(restored.map(|(bounds, _)| bounds).unwrap_or_else(|| {

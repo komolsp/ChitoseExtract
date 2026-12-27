@@ -1,4 +1,5 @@
 use std::{collections::BTreeMap, path::PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use async_channel::Sender;
 use gpui_kit::{
@@ -17,8 +18,46 @@ use serde_json::Value;
 
 use crate::{
     engine::{CustomFilterRule, FilterExtensions, FilterMatchKind, Request, SettingsData},
-    palette, shell_menu,
+    palette, shell_menu, status_gif,
 };
+
+const ABOUT: &str = "关于";
+static GITHUB_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../assets/github.png").to_vec()))
+});
+static FORUM_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../assets/south-plus.png").to_vec()))
+});
+
+fn about_page(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
+    let scale = window.scale_factor();
+    let pixels = (160. * scale).round() as u32;
+    let gif = window.use_asset::<status_gif::StatusGif>(&pixels, cx).flatten();
+    let link = |id: &'static str, icon: Arc<Image>, url: &'static str| {
+        div().id(id).cursor_pointer().size(px(38.)).rounded_full()
+            .flex().items_center().justify_center()
+            .hover(|style| style.bg(rgb(palette::PINK_SELECTION)))
+            .on_click(move |_, _, cx| cx.open_url(url))
+            .child(img(icon).size(px(22.)))
+    };
+    div().flex().flex_col().flex_1().flex_shrink_0()
+        .min_h(px(330.)).items_center().justify_center().gap_2()
+        .child(div().size(px(pixels as f32 / scale)).flex_shrink_0()
+            .when_some(gif, |view, data| view.child(img(data).id("about-gif").size_full())))
+        .child(div().text_size(px(28.)).font_weight(FontWeight::BOLD).child("千岁解压"))
+        .child(div().flex().items_center().gap_2()
+            .child(div().text_size(px(18.)).child("ChitoseExtract"))
+            .child(div().rounded_full().bg(rgb(palette::PINK)).px_2().py_1()
+                .text_sm().child(format!("v{}", crate::APP_VERSION))))
+        .child(div().flex().items_center().text_size(px(14.)).font_family("Segoe Script")
+            .text_color(rgb(0x89576a))
+            .child("Powered by ")
+            .child(div().font_family("KaiTi").child("光默"))
+            .child("komo"))
+        .child(div().flex().items_center().gap_2()
+            .child(link("about-github", GITHUB_ICON.clone(), "https://github.com/komolsp/ChitoseExtract"))
+            .child(link("about-forum", FORUM_ICON.clone(), "https://www.south-plus.net/u.php?action-topic-uid-1180561.html")))
+}
 
 pub struct SettingsEditor {
     data: SettingsData,
@@ -551,17 +590,69 @@ impl SettingsEditor {
     }
 }
 
+impl SettingsEditor {
+    fn config_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let profile = self.profile.join("config.yaml");
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("import-legacy")
+                    .label("导入旧版配置…")
+                    .disabled(self.saving)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        let selected = cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("请选择含有旧版 config.yaml 的目录".into()),
+                        });
+                        let commands = view.commands.clone();
+                        cx.spawn(async move |view, cx| {
+                            if let Ok(Ok(Some(paths))) = selected.await
+                                && let Some(path) = paths.into_iter().next()
+                            {
+                                let _ = view.update(cx, |editor, cx| {
+                                    if commands
+                                        .try_send(Request::ImportLegacy { path })
+                                        .is_ok()
+                                    {
+                                        editor.saving = true;
+                                        editor.error = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    })),
+            )
+            .child(
+                Button::new("advanced-settings")
+                    .label("打开 config.yaml")
+                    .on_click(move |_, _, _| {
+                        let _ = std::process::Command::new("notepad.exe")
+                            .arg(&profile)
+                            .spawn();
+                    }),
+            )
+    }
+}
+
 impl Render for SettingsEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let about = (self.section == ABOUT).then(|| about_page(window, cx));
         let theme = cx.theme();
         let window_handle = window.window_handle();
         let mut sections = self
             .data
             .fields
             .iter()
-            .map(|field| &field.section)
+            .map(|field| field.section.as_str())
             .collect::<Vec<_>>();
         sections.dedup();
+        sections.push(ABOUT);
         let enabled = |key: &str| {
             self.data.fields.iter().find(|field| field.key == key)
                 .and_then(|field| field.value.as_bool()).unwrap_or(true)
@@ -744,7 +835,6 @@ impl Render for SettingsEditor {
                 }
                 row.into_any_element()
             });
-        let profile = self.profile.join("config.yaml");
         div()
             .flex()
             .flex_col()
@@ -756,7 +846,7 @@ impl Render for SettingsEditor {
                     .flex()
                     .gap_2()
                     .children(sections.into_iter().enumerate().map(|(index, section)| {
-                        let section = section.clone();
+                        let section = section.to_owned();
                         let selected = section == self.section;
                         let button = Button::new(("section", index))
                             .label(section.clone())
@@ -780,7 +870,8 @@ impl Render for SettingsEditor {
                     .border_1()
                     .border_color(theme.border)
                     .rounded_md()
-                    .bg(rgb(0xffffff))
+                    .bg(rgb(if about.is_some() { status_gif::PANEL_COLOR } else { palette::WHITE }))
+                    .when_some(about, |view, page| view.child(page))
                     .children(fields)
                     .when(self.section == "路径", |view| {
                         view.child(
@@ -804,6 +895,19 @@ impl Render for SettingsEditor {
                         .when_some(self.shell_menu_error.clone(), |view, error| {
                             view.child(div().text_color(rgb(0x992347)).child(error))
                         })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_shrink_0()
+                                .gap_2()
+                                .mt_4()
+                                .pt_4()
+                                .border_t_1()
+                                .border_color(rgb(palette::LINE))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child("配置管理"))
+                                .child(self.config_actions(cx)),
+                        )
                     })
                     .when(self.section == "重命名", |view| {
                         view.child(self.template(cx))
@@ -822,46 +926,6 @@ impl Render for SettingsEditor {
                             .primary()
                             .disabled(self.saving)
                             .on_click(cx.listener(|view, _, _, cx| view.save(cx))),
-                    )
-                    .child(
-                        Button::new("import-legacy")
-                            .label("导入旧版配置…")
-                            .disabled(self.saving)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                let selected = cx.prompt_for_paths(PathPromptOptions {
-                                    files: false,
-                                    directories: true,
-                                    multiple: false,
-                                    prompt: Some("请选择含有旧版 config.yaml 的目录".into()),
-                                });
-                                let commands = view.commands.clone();
-                                cx.spawn(async move |view, cx| {
-                                    if let Ok(Ok(Some(paths))) = selected.await
-                                        && let Some(path) = paths.into_iter().next()
-                                    {
-                                        let _ = view.update(cx, |editor, cx| {
-                                            if commands
-                                                .try_send(Request::ImportLegacy { path })
-                                                .is_ok()
-                                            {
-                                                editor.saving = true;
-                                                editor.error = None;
-                                                cx.notify();
-                                            }
-                                        });
-                                    }
-                                })
-                                .detach();
-                            })),
-                    )
-                    .child(
-                        Button::new("advanced-settings")
-                            .label("打开 config.yaml")
-                            .on_click(move |_, _, _| {
-                                let _ = std::process::Command::new("notepad.exe")
-                                    .arg(&profile)
-                                    .spawn();
-                            }),
                     ),
             )
     }
