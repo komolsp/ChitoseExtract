@@ -10,7 +10,7 @@ mod settings;
 mod shell_menu;
 mod status_gif;
 
-const APP_VERSION: &str = "2.0";
+const APP_VERSION: &str = "2.0.1";
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -1024,6 +1024,8 @@ impl Render for Workspace {
                 .map(|(_, label)| *label)
                 .unwrap_or(if self.busy { "正在准备" } else { "待机" }),
         };
+        // Keep failures for the final summary without covering live progress.
+        let panel_error = self.status_error.as_ref().filter(|_| !self.busy);
         let status_detail = if self.progress.is_empty() {
             self.elapsed.map(|seconds| format!("耗时 {seconds:.1} 秒"))
         } else {
@@ -1491,7 +1493,7 @@ impl Render for Workspace {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .h(px(if self.status_error.is_some() { 88. } else { 68. }))
+                                    .h(px(if panel_error.is_some() { 88. } else { 68. }))
                                     .flex_shrink_0()
                                     .gap_3()
                                     .px_3()
@@ -1500,7 +1502,7 @@ impl Render for Workspace {
                                     .border_2()
                                     .border_color(rgb(palette::GOLD_BORDER))
                                     .bg(rgb(status_gif::PANEL_COLOR))
-                                    .when_some(self.status_error.clone(), |panel, error| {
+                                    .when_some(panel_error.cloned(), |panel, error| {
                                         panel.child(
                                             div()
                                                 .size_full()
@@ -1527,7 +1529,7 @@ impl Render for Workspace {
                                                 ),
                                         )
                                     })
-                                    .when(self.status_error.is_none(), |panel| panel.child(
+                                    .when(panel_error.is_none(), |panel| panel.child(
                                         div()
                                             .flex_1()
                                             .min_w(px(0.))

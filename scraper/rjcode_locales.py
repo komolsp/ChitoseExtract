@@ -98,12 +98,24 @@ def classify_workno_locale(product_info: dict) -> str | None:
     return None
 
 
+def _language_editions(product_info: dict):
+    # DLsite 有时保留不连续的数字键，JSON 中此时是对象而非数组。
+    entries = product_info.get('language_editions')
+    if isinstance(entries, dict):
+        entries = entries.values()
+    elif not isinstance(entries, (list, tuple)):
+        return
+    for entry in entries:
+        if isinstance(entry, dict):
+            yield entry
+
+
 def rjcodes_from_language_editions(product_info: dict | None) -> dict[str, str]:
     """从 product.json 的 language_editions 映射各语言 RJ 号。"""
     by_locale: dict[str, str] = {}
     if not product_info:
         return by_locale
-    for edition in product_info.get('language_editions') or []:
+    for edition in _language_editions(product_info):
         locale = translation_lang_to_locale(edition.get('lang'))
         workno = normalize_workno(edition.get('workno'))
         if locale in RJCODE_DISPLAY_LOCALES and workno and locale not in by_locale:
@@ -123,7 +135,7 @@ def resolve_edition_workno_for_locale(product_info: dict, scraper_locale: str | 
     edition_lang = _SCRAPER_LOCALE_TO_EDITION_LANG.get(requested)
     if not edition_lang:
         return normalize_workno(product_info.get('workno'))
-    for edition in product_info.get('language_editions') or []:
+    for edition in _language_editions(product_info):
         if str(edition.get('lang') or '').upper() != edition_lang:
             continue
         workno = normalize_workno(edition.get('workno'))

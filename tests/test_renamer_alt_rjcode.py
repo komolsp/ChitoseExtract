@@ -11,11 +11,22 @@ from template_logic import resolve_rename_template
 from scraper.rjcode_locales import (
     collect_rjcodes_by_locale,
     normalize_display_locales,
+    rjcodes_from_language_editions,
+    resolve_edition_workno_for_locale,
     translation_lang_to_locale,
 )
 
 
 class TestRjcodeLocaleHelpers(unittest.TestCase):
+    def test_sparse_language_editions(self):
+        jp = {'workno': 'RJ01990001', 'lang': 'JPN'}
+        tw = {'workno': 'RJ01990002', 'lang': 'CHI_HANT'}
+        for entries in ([jp, tw], {'2': jp, '3': tw}, [None, 'bad', jp, tw]):
+            info = {'workno': jp['workno'], 'language_editions': entries}
+            self.assertEqual(rjcodes_from_language_editions(info),
+                             {'ja_jp': jp['workno'], 'zh_tw': tw['workno']})
+            self.assertEqual(resolve_edition_workno_for_locale(info, 'zh_tw'), tw['workno'])
+
     def test_translation_lang_to_locale(self):
         self.assertEqual(translation_lang_to_locale('zh-CN'), 'zh_cn')
         self.assertEqual(translation_lang_to_locale('zh_TW'), 'zh_tw')

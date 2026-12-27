@@ -3282,6 +3282,9 @@ def rename_loop():
                 )
             continue
         # 确保 work_root 文件夹名含 RJ，否则 dlrenamer Scanner 无法识别
+        report = getattr(progress_ui, 'report_stage', None)
+        if report:
+            report(f'正在重命名：{os.path.basename(rename_root)}')
         try:
             if _is_under_output(rename_root) or _under_work_root(rename_root):
                 relocated = insert_rj(timeline)

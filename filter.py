@@ -417,6 +417,7 @@ class Filter():
             raise FilterDeleteError('过滤后将不剩任何音频，已保留原文件')
         hit = False
         failed: list[str] = []
+        deferred_dirs = []
         for root, dirs, files in file_safety.walk(path, topdown=True):
             pause_checkpoint()
             if self.filter_dir:
@@ -424,6 +425,7 @@ class Filter():
                     dir_path = os.path.join(root, dir_name)
                     matched = self._matches_directory(dir_path, base)
                     if matched and dir_path in preserve_layout and self._is_extension_only_dir_match(matched):
+                        deferred_dirs.append(dir_path)
                         continue
                     if matched:
                         try:
@@ -458,6 +460,23 @@ class Filter():
                         continue
                     self.logger.info('过滤文件: [ {} ] 命中关键词： [ {} ]'.format(file_path, matched))
                     hit = True
+        # A protected track may have belonged to a separately filtered subtree
+        # (e.g. mp3/SEなし). Revisit only matched format folders, children first.
+        for folder in reversed(deferred_dirs):
+            pause_checkpoint()
+            try:
+                file_safety.require_plain(folder)
+                with os.scandir(folder) as entries:
+                    if next(entries, None) is not None:
+                        continue
+                os.rmdir(folder)
+                hit = True
+                self.logger.info(f'清理过滤后的空目录：[ {folder} ]')
+            except FileNotFoundError:
+                continue
+            except OSError as err:
+                failed.append(folder)
+                self.logger.warning(f'空目录清理失败，保留目录：[ {folder} ]: {err}')
         if failed:
             # 单个目标失败（例如被播放器占用）不中断整棵作品：走到这里时所有目标
             # 都已尝试处理过，这里只汇总告知哪些没删掉。但失败必须跨边界上报——

@@ -68,6 +68,35 @@ class TestExtensionOnlyFileTypeRules(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.root, '01_mp3', 'a.mp3')))
         self.assertFalse(os.path.exists(os.path.join(self.root, 'track.mp3')))
 
+class TestNestedFormatCleanup(unittest.TestCase):
+    def test_no_se_subtree_removed_before_mp3_parent_cleanup(self):
+        rules = dict(DEFAULT_FILTER_RULES, mp3=True, no_se_folder=True, no_se_all=True)
+        for keep in (False, True):
+            with self.subTest(keep=keep), tempfile.TemporaryDirectory() as root:
+                base = os.path.join(root, '作品')
+                folder = os.path.join(base, 'mp3')
+                def track(*parts):
+                    path = os.path.join(base, *parts)
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, 'wb') as stream:
+                        stream.write(b'audio')
+                    return path
+                track('mp3', 'SEなし', '01.mp3')
+                wav = track('wav', 'SEあり', '01.wav')
+                if keep:
+                    unique = track('mp3', '特典', 'bonus.mp3')
+                    lyrics = track('mp3', '特典', 'bonus.lrc')
+                flt = Filter(build_filter_keywords(rules), True, _Log())
+                with mock.patch('task_runner.delete_file', side_effect=shutil.rmtree):
+                    self.assertTrue(flt.post_filter(root))
+                self.assertFalse(os.path.exists(os.path.join(folder, 'SEなし')))
+                self.assertEqual(os.path.isdir(folder), keep)
+                self.assertTrue(os.path.isfile(wav))
+                if keep:
+                    self.assertTrue(os.path.isfile(unique))
+                    self.assertTrue(os.path.isfile(lyrics))
+
+
 class TestPostFilterWithFlac(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch('filter._valid_lossless', return_value=True))
