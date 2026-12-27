@@ -29,7 +29,7 @@ class ZipPasswordTests(unittest.TestCase):
 
     def test_encrypted_container_requires_password(self):
 
-        archive = Zip(r'D:\work\RJ01620216.7z', ['secret'])
+        archive = Zip(r'D:\work\RJ01990001.7z', ['secret'])
 
         archive.file_list = ['inner.zip']
 
@@ -45,7 +45,7 @@ class ZipPasswordTests(unittest.TestCase):
 
     def test_encrypted_7z_empty_password_scan_not_current(self):
 
-        archive = Zip(r'D:\work\RJ01620216.7z', ['secret'])
+        archive = Zip(r'D:\work\RJ01990001.7z', ['secret'])
 
         archive.file_list = ['inner.zip']
 
@@ -244,7 +244,7 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
 
         self.assertEqual(Unzipper._password_probe_member(archive), '2.zip')
 
-    def test_verified_7z_accepts_usable_partial_inner_extract(self):
+    def test_verified_7z_salvages_partial_without_marking_verified(self):
         from unzip_process_pool import ProcessResourceManager
         from unzipper import Unzipper
 
@@ -271,8 +271,8 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
                 archive, output_path, known_password=True,
             ))
 
-            self.assertTrue(archive.is_extract_password_verified())
-            self.assertEqual(archive.verified_password(), 'secret')
+            self.assertFalse(archive.is_extract_password_verified())
+            self.assertIn('CRC Failed', archive.partial_error)
 
     def test_encrypted_extract_skips_garbage_success_and_tries_next_password(self):
         from unzip_process_pool import ProcessResourceManager
@@ -284,7 +284,7 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
             os.makedirs(output_path)
             with open(path, 'wb') as fh:
                 fh.write(b'7z\xbc\xaf\x27\x1c' + b'\x00' * 16)
-            archive = Zip(path, ['first', 'second'])
+            archive = Zip(path, ['first', 'second'], covered=True)
             archive.file_list = ['payload.bin']
             archive.compression_ratio_info = {'encrypted': True}
             archive.mark_namelist_scanned('first')
@@ -353,7 +353,7 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
 
-            corrupt = os.path.join(tmp, 'RJ01620216.zip')
+            corrupt = os.path.join(tmp, 'RJ01990001.zip')
 
             with open(corrupt, 'wb') as fh:
 
@@ -387,7 +387,7 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
 
-            outer_path = os.path.join(tmp, 'RJ01620216.7z')
+            outer_path = os.path.join(tmp, 'RJ01990001.7z')
 
             output_path = os.path.join(tmp, 'out')
 
@@ -397,7 +397,7 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
 
                 fh.write(b'7z\xbc\xaf\x27\x1c' + b'\x00' * 16)
 
-            with open(os.path.join(output_path, 'RJ01620216.zip'), 'wb') as fh:
+            with open(os.path.join(output_path, 'RJ01990001.zip'), 'wb') as fh:
 
                 fh.write(b'PK\x03\x04' + b'\xff' * 64)
 
@@ -405,7 +405,7 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
 
             zip_obj = Zip(outer_path, ['wrong'], False)
 
-            zip_obj.file_list = ['RJ01620216.zip']
+            zip_obj.file_list = ['RJ01990001.zip']
 
             zip_obj.compression_ratio_info = {'encrypted': True}
 
@@ -417,7 +417,7 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
 
             unzipper._run_single_unzip = mock.MagicMock(
 
-                return_value=(1, 'ERROR: CRC Failed in encrypted file. Wrong password? : RJ01620216.zip'),
+                return_value=(1, 'ERROR: CRC Failed in encrypted file. Wrong password? : RJ01990001.zip'),
 
             )
 
@@ -612,6 +612,71 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
             unzipper.unzip(archive, os.path.join(tmp, 'out'), 100, 50)
 
             unzipper.password_collision.assert_called_once()
+
+    def test_clear_rar_volumes_use_empty_password_and_report_extraction_error(self):
+        from pathlib import Path
+        from unzipper import Unzipper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            volumes = [str(Path(tmp, f'split.part{index}.rar')) for index in (1, 2)]
+            for path in volumes:
+                Path(path).write_bytes(b'Rar!\x1a\x07\x01\x00')
+            archive = Zip(volumes[0], ['library-password'], volumes=volumes)
+            logger = mock.Mock()
+            unzipper = Unzipper(logger, mock.Mock())
+            with (
+                mock.patch.object(unzipper.driver, 'get_namelist',
+                                  return_value=(['track.wav'], {'encrypted': False})) as list_archive,
+                mock.patch.object(unzipper, '_run_single_unzip',
+                                  return_value=(1, 'CRC Failed : track.wav')) as extract_archive,
+            ):
+                self.assertTrue(unzipper.load_namelist(archive))
+                output = os.path.join(tmp, 'out')
+                self.assertIsNone(unzipper.unzip(archive, output, 25, 50))
+
+            self.assertEqual(list_archive.call_args.kwargs['password'], '')
+            extract_archive.assert_called_once_with(archive, output, '')
+            logger.warning.assert_called_once()
+            self.assertIn('CRC Failed', logger.warning.call_args.args[0])
+            logger.info.assert_not_called()
+
+    def test_rar_volume_gap_never_enters_password_probes(self):
+        from pathlib import Path
+        import archive_registry
+        from file_type_detection import inspect_path
+        from unzipper import Unzipper
+        from volume.resolver import is_complete_volume_group
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parts = [str(Path(tmp, f'rar-gap.part{index}.rar')) for index in (1, 3, 4)]
+            for part in parts:
+                Path(part).write_bytes(b'Rar!\x1a\x07\x01\x00' + b'\x00' * 64)
+            self.assertFalse(is_complete_volume_group(parts))
+            self.assertIn('缺少第 2 卷', inspect_path(parts[1], volumes=True).detail)
+            logger = mock.Mock()
+            unzipper = Unzipper(logger, mock.Mock())
+            discovered, unresolved = [], []
+            with (
+                mock.patch.object(archive_registry, 'note_discovered'),
+                mock.patch.object(unzipper.driver, 'get_namelist') as list_archive,
+                mock.patch.object(unzipper.driver, 'unzip') as extract_archive,
+            ):
+                self.assertFalse(unzipper.find_zip(
+                    parts[1], [], False, [], discovered,
+                    unresolved_list=unresolved, collect_unresolved=True,
+                ))
+                self.assertFalse(discovered)
+                self.assertEqual(len(unresolved), 1)
+                self.assertEqual(unresolved[0].volumes, parts)
+                self.assertIsNone(unzipper.unzip(unresolved[0], os.path.join(tmp, 'out'), 25, 50))
+
+            list_archive.assert_not_called()
+            extract_archive.assert_not_called()
+            logger.info.assert_not_called()
+            self.assertTrue(any(
+                '缺少第 %s 卷' in call.args[0] and call.args[1] == 2
+                for call in logger.warning.call_args_list
+            ))
 
     def test_split_zip_namelist_probe_does_not_hide_correct_candidate(self):
         from seven_z_driver import UnzipError
@@ -868,8 +933,8 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
             'store_encrypted': True,
             'file_size': 3775660497,
         }
-        detail = Zip.format_manual_7z_status_detail(r'D:\下载\RJ01620216.7z', probe)
-        self.assertIn('RJ01620216.7z', detail)
+        detail = Zip.format_manual_7z_status_detail(r'D:\下载\RJ01990001.7z', probe)
+        self.assertIn('RJ01990001.7z', detail)
         self.assertIn('仅内容加密', detail)
         self.assertIn('单Block', detail)
         self.assertIn('Copy存储', detail)
@@ -882,10 +947,10 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
 
         task_runner.timelines.clear()
         task_runner.passwords = []
-        zip_obj = Zip(r'D:\work\RJ01620216.7z', [], False)
+        zip_obj = Zip(r'D:\work\RJ01990001.7z', [], False)
         zip_obj.manual_password_only = True
         zip_obj.compression_ratio_info['manual_password_only'] = True
-        timeline = Timeline(Archive(r'D:\work\RJ01620216.7z'), 'unzip_failed', zip_obj)
+        timeline = Timeline(Archive(r'D:\work\RJ01990001.7z'), 'unzip_failed', zip_obj)
         task_runner.timelines.append(timeline)
 
         self.assertFalse(task_runner.requeue_unzip_failure(timeline))
@@ -948,7 +1013,62 @@ class UnzipperOuterPasswordTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(out_dir, 'inner.bin')))
 
 
+    def test_wz_aes_extracts_mixed_filename_encodings(self):
+        from pathlib import Path
+        import struct
+        from zlib import crc32
+
+        import pyzipper
+
+        from zip_wz_aes import extract
+
+        class LegacyName(pyzipper.AESZipFile.zipinfo_cls):
+            def __init__(self, name, encoding, *, unicode_path=True, crc_offset=0):
+                self.raw = name.encode(encoding)
+                super().__init__(self.raw.decode('cp437'))
+                if unicode_path:
+                    extra = struct.pack('<BI', 1, crc32(self.raw) + crc_offset) + name.encode('utf-8')
+                    self.extra = struct.pack('<HH', 0x7075, len(extra)) + extra
+
+            def _encodeFilenameFlags(self):
+                return self.raw, self.flag_bits
+
+            def encode_extra(self, crc, compress_type):
+                aes_extra, crc, compress_type = super().encode_extra(crc, compress_type)
+                return aes_extra + self.extra, crc, compress_type
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'mixed.zip'
+            legacy_gbk = '作品/作品概要.txt'
+            legacy_jp = '日本語/音声.txt'
+            utf8 = '作品/立ち絵.txt'
+            unmarked = '字幕.txt'
+            invalid = LegacyName('錯誤.txt', 'gbk', crc_offset=1)
+            with pyzipper.AESZipFile(path, 'w', encryption=pyzipper.WZ_AES) as archive:
+                archive.setpassword(b'secret')
+                archive.writestr(LegacyName(legacy_gbk, 'gbk'), 'gbk entry')
+                archive.writestr(LegacyName(legacy_jp, 'cp932'), 'cp932 entry')
+                archive.writestr(utf8, 'utf-8 entry')
+                archive.writestr(LegacyName(unmarked, 'utf-8', unicode_path=False), 'unmarked entry')
+                archive.writestr(invalid, 'invalid extra')
+                archive.writestr(LegacyName('空資料夾/', 'gbk'), b'')
+
+            selected = root / 'selected'
+            extract(path, selected, 'secret', member=legacy_gbk.replace('/', chr(92)))
+            self.assertEqual((selected / legacy_gbk).read_text(), 'gbk entry')
+            self.assertFalse((selected / utf8).exists())
+
+            output = root / 'full'
+            extract(path, output, 'secret')
+            self.assertEqual((output / legacy_gbk).read_text(), 'gbk entry')
+            self.assertEqual((output / legacy_jp).read_text(), 'cp932 entry')
+            self.assertEqual((output / utf8).read_text(), 'utf-8 entry')
+            self.assertEqual((output / unmarked).read_text(), 'unmarked entry')
+            self.assertEqual((output / invalid.filename).read_text(), 'invalid extra')
+            self.assertTrue((output / '空資料夾').is_dir())
+
+
 if __name__ == '__main__':
 
     unittest.main()
-

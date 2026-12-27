@@ -11,6 +11,7 @@ from filter_rules import DEFAULT_FILTER_RULES, build_filter_keywords
 
 class FilterRecycleCollisionTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch('filter._valid_lossless', return_value=True))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.output = os.path.join(self.tmp.name, 'output')
@@ -117,7 +118,7 @@ class FilterRecycleCollisionTests(unittest.TestCase):
         self.assertEqual(timeline.get_current_record().ops, 'filter_failed')
         self.assert_content(source)
 
-    def test_folder_recycle_can_recover_individual_file_failure(self):
+    def test_file_failure_never_triggers_recursive_folder_delete(self):
         source = self.write(os.path.join(self.work, 'MP3', 'track.mp3'))
         lossless = self.write(os.path.join(self.work, 'track.flac'), b'lossless audio')
         original_delete = task_runner.delete_file
@@ -126,9 +127,9 @@ class FilterRecycleCollisionTests(unittest.TestCase):
             return False if path == source else original_delete(path)
 
         with mock.patch.object(task_runner, 'delete_file', side_effect=delete):
-            self.assertTrue(self.make_filter().post_filter(self.work))
-        self.assertFalse(os.path.exists(source))
-        self.assert_content(os.path.join(self.recycle, self.work_name, 'MP3', 'track.mp3'))
+            with self.assertRaises(filter_module.FilterDeleteError):
+                self.make_filter().post_filter(self.work)
+        self.assert_content(source)
         self.assert_content(lossless, b'lossless audio')
 
     def test_post_filter_recycles_with_archive_collision_and_keeps_lossless(self):

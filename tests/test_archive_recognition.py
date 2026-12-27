@@ -6,12 +6,14 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 import app_paths
 from archive_recognition import (
     ArchiveEncryption,
     ArchiveLayout,
+    ArchiveRecognitionCache,
     ExtractBackend,
     RecognitionContext,
     recognize_archive,
@@ -19,6 +21,7 @@ from archive_recognition import (
 from seven_z_driver import SevenZDriver
 from tests import archive_fixture_builder as fixtures
 from zip import Zip
+from unzipper import Unzipper
 
 
 def _has_seven_zip() -> bool:
@@ -45,6 +48,23 @@ class ArchiveRecognitionContractTests(unittest.TestCase):
             self.assertFalse(result.password_required)
             self.assertTrue(result.matches_current_file(path))
             self.assertTrue(result.strategy_pairs())
+
+    def test_bin_extension_needs_archive_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ordinary = os.path.join(tmp, 'ordinary.bin')
+            with open(ordinary, 'wb') as handle:
+                handle.write(b'\xde\xad\xbe\xef' * 1024)
+            invalid_gzip = os.path.join(tmp, 'invalid-gzip.bin')
+            with open(invalid_gzip, 'wb') as handle:
+                handle.write(b'\x1f\x8b\x08\x08' + b'\xff' * 4096)
+            renamed = self._write_zip(tmp, 'renamed.bin')
+            for context in RecognitionContext:
+                with self.subTest(context=context):
+                    for path in (ordinary, invalid_gzip):
+                        self.assertFalse(recognize_archive(path, context=context).is_candidate)
+                    result = recognize_archive(renamed, context=context)
+                    self.assertTrue(result.is_candidate)
+                    self.assertEqual(result.actual_format, 'zip')
 
     def test_nested_context_keeps_plain_media_out(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -84,6 +104,48 @@ class ArchiveRecognitionContractTests(unittest.TestCase):
                 handle.write(b'replaced')
 
             self.assertFalse(result.matches_current_file(path))
+
+    def test_cached_facts_are_reused_until_file_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_zip(tmp)
+            cache = ArchiveRecognitionCache()
+            with mock.patch('archive_recognition.recognize_archive', wraps=recognize_archive) as probe:
+                first = cache.get(path)
+                self.assertIs(cache.get(path), first)
+                self.assertEqual(probe.call_count, 1)
+                with open(path, 'ab') as handle:
+                    handle.write(b'changed')
+                self.assertIsNot(cache.get(path), first)
+                self.assertEqual(probe.call_count, 2)
+
+    def test_clear_zip_uses_only_empty_password_for_namelist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_zip(tmp)
+            zipper = Unzipper(mock.Mock(), None)
+            archive = Zip(path, ['old-password'], recognition=recognize_archive(path))
+            with mock.patch.object(zipper.driver, 'get_namelist',
+                                   return_value=(['payload.txt'], {'encrypted': False})) as load:
+                self.assertTrue(zipper.load_namelist(archive))
+                self.assertEqual([call.kwargs['password'] for call in load.call_args_list], [''])
+
+    def test_aes_routes_correct_candidate_directly_to_listing(self):
+        import pyzipper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'mixed.zip')
+            with pyzipper.AESZipFile(path, 'w') as archive:
+                archive.writestr('clear.txt', 'readme')
+                archive.setencryption(pyzipper.WZ_AES)
+                archive.setpassword(b'fixture-password')
+                archive.writestr('secret.txt', 'test data')
+            zipper = Unzipper(mock.Mock(), None)
+            archive = Zip(path, ['wrong', 'fixture-password'], recognition=recognize_archive(path))
+            with mock.patch.object(zipper.driver, 'get_namelist',
+                                   return_value=(['clear.txt', 'secret.txt'], {'encrypted': True})) as load:
+                self.assertTrue(zipper.load_namelist(archive))
+                self.assertEqual([call.kwargs['password'] for call in load.call_args_list],
+                                 ['fixture-password'])
+            self.assertEqual(archive.namelist_password(), 'fixture-password')
 
     def test_zip_entity_consumes_and_enriches_recognition(self):
         with tempfile.TemporaryDirectory() as tmp:

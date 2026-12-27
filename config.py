@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import copy
+import tempfile
 from typing import Any
 
 from ruamel.yaml import YAML
@@ -10,30 +11,51 @@ from ruamel.yaml.comments import CommentedMap
 
 import pk_logger
 from config_file import DEFAULT_CONFIG as RENAMER_DEFAULT_CONFIG
-from filter_rules import build_filter_keywords, extra_filter_keywords, resolve_filter_rules
+from filter_rules import (
+    build_filter_keywords, extra_filter_keywords, normalize_filter_extensions, resolve_filter_rules,
+)
+from lyric_formats import FORMATS as SUBTITLE_FORMATS
 
-logger = pk_logger.Pk_logger('config_logger', 'log.txt').add_log_handler().get_logger()
+logger = pk_logger.Pk_logger('config_logger', 'log.txt').get_logger()
 
 CONFIG_PATH = 'config.yaml'
 LEGACY_RENAMER_CONFIG_PATH = os.path.join('dlrenamer', 'config.json')
 
 # 缺失时自动补全的非关键项默认值
+_SCRIPT_FLAGS = {
+    'subtitle_format_enabled': True,
+    'subtitle_script_enabled': False,
+    'subtitle_convert_text': True,
+    'subtitle_convert_name': False,
+}
 _CONFIG_DEFAULTS: dict[str, Any] = {
+    **_SCRIPT_FLAGS,
+    'subtitle_script': 't2s',
     'logical_deletion': True,
+    'flatten_wrappers': True,
     'del_after_unzip': False,
     'del_after_reunzip': True,
     'auto_next': True,
+    'lyrics_target': 'lrc',
+    'subtitle_sources': list(SUBTITLE_FORMATS),
+    'subtitle_recycle_source': False,
     'max_thread': 4,
+    'parallel_unzip_formats': ['aes_zip'],
+    'native_aes_single_entry': True,
     'thread_threshold_mb': 25.6,
     'thread_compression_ratio': 50,
-    'seven_z_mmt': 0,
     'blacklist': [],
 }
+_PARALLEL_UNZIP_FORMATS = ('zip', 'split_zip', '7z', 'aes_zip', 'nested_zip', 'encrypted_7z')
 _STRICT_TOP_LEVEL_BOOLEAN_FIELDS = (
+    *_SCRIPT_FLAGS,
     'logical_deletion',
+    'flatten_wrappers',
+    'native_aes_single_entry',
     'del_after_unzip',
     'del_after_reunzip',
     'auto_next',
+    'subtitle_recycle_source',
 )
 
 _AUDIO_CONVERT_DEFAULTS: dict[str, Any] = {
@@ -48,6 +70,7 @@ _AUDIO_CONVERT_DEFAULTS: dict[str, Any] = {
 _AUDIO_TAG_DEFAULTS: dict[str, Any] = {
     'extensions': ['.flac', '.mp3', '.wav'],
     'embed_cover': True,
+    'embed_lyrics': False,
     'save_cover_jpg': True,
     'force_retag': False,
     'cv_max_count': 4,
@@ -56,20 +79,24 @@ _AUDIO_TAG_DEFAULTS: dict[str, Any] = {
 
 # 流水线步骤（顺序固定）；默认仅常规四步参与 auto_next
 WORKFLOW_STEP_OPTIONS: tuple[tuple[str, str], ...] = (
+    ('recognize', '文件识别'),
     ('unzip', '解压'),
     ('archive', '归档'),
     ('filter', '过滤'),
     ('rename', '重命名'),
     ('convert_audio', '转flac'),
+    ('convert_lyrics', '字幕转换'),
     ('tag_audio', '写入元数据'),
 )
 WORKFLOW_STEP_IDS: tuple[str, ...] = tuple(step_id for step_id, _ in WORKFLOW_STEP_OPTIONS)
 DEFAULT_WORKFLOW_STEPS: dict[str, bool] = {
+    'recognize': True,
     'unzip': True,
     'archive': True,
     'filter': True,
     'rename': True,
     'convert_audio': False,
+    'convert_lyrics': False,
     'tag_audio': False,
 }
 
@@ -189,8 +216,17 @@ def _load_yaml(path: str):
 
 
 def _save_yaml(path: str, data):
-    with open(path, 'w', encoding='utf-8') as conf:
-        _get_yaml().dump(data, conf)
+    directory = os.path.dirname(os.path.abspath(path))
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory,
+                                         prefix='.config-', delete=False) as conf:
+            temporary = conf.name
+            _get_yaml().dump(data, conf)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def _append_bool_field_error(
@@ -244,7 +280,7 @@ def _validate_config_boolean_types(raw: dict) -> list[str]:
 
     audio_tag = _config_section(raw, 'audio_tag', errors)
     if audio_tag is not None:
-        for key in ('embed_cover', 'save_cover_jpg', 'force_retag'):
+        for key in ('embed_cover', 'embed_lyrics', 'save_cover_jpg', 'force_retag'):
             _append_bool_field_error(errors, audio_tag, key, f'audio_tag.{key}')
     return errors
 
@@ -262,6 +298,15 @@ def _prepare_config(raw: dict | None) -> dict:
         )
 
     merged = dict(raw)
+    # Older profiles stored the on/off state in the direction itself.
+    direction = raw.get('subtitle_script', 'off')
+    merged.setdefault('subtitle_script_enabled', direction in ('s2t', 't2s'))
+    if direction == 'off':
+        merged['subtitle_script'] = 't2s'
+    merged.setdefault('subtitle_format_enabled', not (
+        merged['subtitle_script_enabled'] and raw.get('subtitle_keep_format') is True))
+    if raw.get('subtitle_convert_audio_name') is True and 'subtitle_format_enabled' not in raw:
+        merged['subtitle_convert_name'] = True
     applied_defaults: list[str] = []
     for key, default in _CONFIG_DEFAULTS.items():
         if key not in merged or (
@@ -285,6 +330,19 @@ def _prepare_config(raw: dict | None) -> dict:
             critical_errors,
         )
 
+    if merged['subtitle_script'] not in ('s2t', 't2s'):
+        raise ConfigError('字幕繁简转换配置错误：', ['subtitle_script 必须是 s2t 或 t2s'])
+    sources = merged['subtitle_sources']
+    if not isinstance(sources, list) or any(item not in SUBTITLE_FORMATS for item in sources):
+        raise ConfigError('字幕来源格式配置错误：', ['subtitle_sources 必须是仅含 lrc、srt、vtt 的列表'])
+
+    parallel_formats = merged['parallel_unzip_formats']
+    if not isinstance(parallel_formats, list) or any(kind not in _PARALLEL_UNZIP_FORMATS
+                                                     for kind in parallel_formats):
+        raise ConfigError('并行解压格式配置错误：', [
+            'parallel_unzip_formats 可包含 zip、split_zip、7z、aes_zip、nested_zip、encrypted_7z',
+        ])
+
     boolean_errors = _validate_config_boolean_types(merged)
     if boolean_errors:
         raise ConfigError(
@@ -304,34 +362,41 @@ class Config:
         raw = get_config(CONFIG_PATH)
         self._apply_config(_prepare_config(raw))
 
-    def load_config(self):
-        raw = get_config(CONFIG_PATH)
-        if raw is None:
-            return
-        self._apply_config(_prepare_config(raw))
-
     def _apply_config(self, raw: dict):
-        self._raw = raw
         path_section = raw['path']
         self.output_path = str(path_section['output']).strip()
         self.resource_path = (path_section.get('resource') or '').strip()
         self.recycle_path = str(path_section['recycle']).strip()
         self.logical_deletion = raw['logical_deletion']
+        self.flatten_wrappers = raw['flatten_wrappers']
         self.del_after_unzip = raw['del_after_unzip']
         filter_section = raw.get('filter') or {}
         self.filter_rules = resolve_filter_rules(filter_section)
         self.filter_extra_kw = extra_filter_keywords(filter_section, self.filter_rules)
+        try:
+            self.filter_extensions = normalize_filter_extensions(
+                filter_section.get('appended_keywords', {}), filter_section.get('custom_rules', []),
+            )
+        except ValueError as err:
+            raise ConfigError('过滤规则配置错误：', [str(err)]) from err
         self.filter_kw = build_filter_keywords(self.filter_rules, self.filter_extra_kw)
         self.filter_dir = filter_section.get('filter_dir', filter_section.get('filte_dir', True))
         self.del_after_reunzip = raw['del_after_reunzip']
         self.auto_next = raw['auto_next']
+        self.lyrics_target = raw['lyrics_target'] if raw['lyrics_target'] in SUBTITLE_FORMATS else 'lrc'
+        self.subtitle_sources = tuple(dict.fromkeys(raw['subtitle_sources']))
+        self.subtitle_recycle_source = raw['subtitle_recycle_source']
+        self.subtitle_script = raw['subtitle_script']
+        for key in _SCRIPT_FLAGS:
+            setattr(self, key, raw[key])
         self.workflow_steps = resolve_workflow_steps(raw.get('workflow_steps'))
         self.max_thread = int(raw['max_thread'])
+        self.parallel_unzip_formats = tuple(dict.fromkeys(raw['parallel_unzip_formats']))
+        self.native_aes_single_entry = raw['native_aes_single_entry']
         self.thread_threshold_mb = float(raw['thread_threshold_mb'])
         self.thread_compression_ratio = float(raw['thread_compression_ratio'])
-        self.seven_z_mmt = int(raw.get('seven_z_mmt', 0) or 0)
         self.blacklist = raw.get('blacklist') or []
-        self.renamer_config = raw.get('renamer') or dict(RENAMER_DEFAULT_CONFIG)
+        self.renamer_config = _merge_section_defaults(raw.get('renamer'), RENAMER_DEFAULT_CONFIG)
         self.audio_convert_config = _merge_section_defaults(
             raw.get('audio_convert'),
             _AUDIO_CONVERT_DEFAULTS,
@@ -404,9 +469,15 @@ def save_settings(updates: dict) -> tuple[bool, str | None]:
             path_section['recycle'] = _normalize_config_path(updates['recycle_path'])
 
         for key in ('logical_deletion', 'del_after_unzip', 'del_after_reunzip', 'auto_next',
-                    'max_thread'):
+                    'flatten_wrappers',
+                    'max_thread', 'lyrics_target', 'subtitle_sources', 'subtitle_recycle_source',
+                    'subtitle_script', *_SCRIPT_FLAGS):
             if key in updates:
                 document[key] = updates[key]
+
+        if 'subtitle_format_enabled' in updates and 'subtitle_script_enabled' in updates:
+            for key in ('subtitle_keep_format', 'subtitle_convert_audio_name', 'subtitle_convert_title'):
+                document.pop(key, None)
 
         if 'workflow_steps' in updates:
             steps_map = CommentedMap()
@@ -415,7 +486,7 @@ def save_settings(updates: dict) -> tuple[bool, str | None]:
                 steps_map[step_id] = bool(resolved.get(step_id, False))
             document['workflow_steps'] = steps_map
 
-        if 'filter_dir' in updates or 'filter_rules' in updates:
+        if any(key in updates for key in ('filter_dir', 'filter_rules', 'filter_extensions')):
             filter_section = document.setdefault('filter', CommentedMap())
             if 'filter_dir' in updates:
                 filter_section['filter_dir'] = updates['filter_dir']
@@ -428,6 +499,12 @@ def save_settings(updates: dict) -> tuple[bool, str | None]:
                 filter_section['keyword'] = build_filter_keywords(
                     updates['filter_rules'], extras,
                 )
+            if 'filter_extensions' in updates:
+                extensions = updates['filter_extensions']
+                filter_section.update(normalize_filter_extensions(
+                    extensions.get('appended_keywords', filter_section.get('appended_keywords', {})),
+                    extensions.get('custom_rules', filter_section.get('custom_rules', [])),
+                ))
 
         renamer_section = document.setdefault('renamer', CommentedMap())
         renamer_keys = {
@@ -448,6 +525,7 @@ def save_settings(updates: dict) -> tuple[bool, str | None]:
                 if update_key == 'renamer_rjcode_display_locales':
                     from scraper.rjcode_locales import normalize_display_locales
                     renamer_section[yaml_key] = normalize_display_locales(value)
+                    renamer_section.pop('renamer_include_alt_rjcodes', None)
                 else:
                     renamer_section[yaml_key] = value
 
@@ -466,7 +544,7 @@ def save_settings(updates: dict) -> tuple[bool, str | None]:
                     workers = 4
                 audio_section['max_workers'] = max(1, min(32, workers))
 
-        if 'tag_max_workers' in updates or 'tag_embed_cover' in updates or 'tag_save_cover_jpg' in updates:
+        if any(key in updates for key in ('tag_max_workers', 'tag_embed_cover', 'tag_embed_lyrics', 'tag_save_cover_jpg')):
             tag_section = document.setdefault('audio_tag', CommentedMap())
             if 'tag_max_workers' in updates:
                 try:
@@ -476,6 +554,8 @@ def save_settings(updates: dict) -> tuple[bool, str | None]:
                 tag_section['max_workers'] = max(1, min(32, workers))
             if 'tag_embed_cover' in updates:
                 tag_section['embed_cover'] = bool(updates['tag_embed_cover'])
+            if 'tag_embed_lyrics' in updates:
+                tag_section['embed_lyrics'] = updates['tag_embed_lyrics']
             if 'tag_save_cover_jpg' in updates:
                 tag_section['save_cover_jpg'] = bool(updates['tag_save_cover_jpg'])
 

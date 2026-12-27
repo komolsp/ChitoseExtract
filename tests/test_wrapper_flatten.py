@@ -2,11 +2,38 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import file_ops
+import task_runner
 from file_ops import flatten_wrapper_dirs
 
 
 class WrapperFlattenTest(unittest.TestCase):
+    def setUp(self):
+        self.recycle = self.enterContext(tempfile.TemporaryDirectory(prefix='wrapper_recycle_'))
+        self.enterContext(patch.object(file_ops, '_discard_dir_path_hook', self._recycle_wrapper))
+
+    def _recycle_wrapper(self, path):
+        shutil.move(path, self.recycle)
+
+    def test_wrapper_switch(self):
+        for wrappers, expected in (
+            (False, 'outer/disc/track.wav'),
+            (True, 'disc/track.wav'),
+        ):
+            conf = SimpleNamespace(flatten_wrappers=wrappers)
+            with self.subTest(conf=conf), tempfile.TemporaryDirectory() as root, \
+                    patch.object(task_runner, 'conf', conf), patch.object(task_runner, 'timelines', []), \
+                    patch.object(file_ops, '_discard_dir_path_hook', os.rmdir):
+                track = Path(root, 'outer/disc/track.wav')
+                track.parent.mkdir(parents=True)
+                track.write_bytes(b'audio')
+                task_runner._flatten_work_root(root)
+                self.assertEqual(Path(root, expected).read_bytes(), b'audio')
+
     def test_flatten_preserves_numeric_files_and_contents(self):
         with tempfile.TemporaryDirectory() as root:
             content_dir = os.path.join(root, 'wrapper', 'contents')
@@ -39,6 +66,7 @@ class WrapperFlattenTest(unittest.TestCase):
             flatten_wrapper_dirs(d)
             self.assertTrue(os.path.isfile(os.path.join(d, 'sub', 'track.wav')))
             self.assertFalse(os.path.exists(os.path.join(d, 'w1')))
+            self.assertEqual(set(os.listdir(self.recycle)), {'w1', 'w2'})
         finally:
             shutil.rmtree(d, ignore_errors=True)
 

@@ -26,7 +26,9 @@ class NestedWorkRootGuardTests(unittest.TestCase):
             thread_threshold_mb=200,
             thread_compression_ratio=0.5,
         )
+        from unzipper import Unzipper
         task_runner.unzipper = mock.MagicMock()
+        task_runner.unzipper._staged_sizes = Unzipper._staged_sizes
         task_runner.logger = mock.MagicMock()
         task_runner.passwords = []
 
@@ -95,7 +97,8 @@ class NestedWorkRootGuardTests(unittest.TestCase):
                 return output_path
 
             task_runner.unzipper.unzip.side_effect = fake_unzip
-            result = task_runner.unzip(timeline)
+            with mock.patch.object(task_runner, 'filter', SimpleNamespace(pre_filter=lambda files, **kwargs: files)):
+                result = task_runner.unzip(timeline)
 
             self.assertEqual(os.path.normcase(result), os.path.normcase(bonus_dir))
             self.assertIn(os.path.normpath(work_root), task_runner._work_roots)

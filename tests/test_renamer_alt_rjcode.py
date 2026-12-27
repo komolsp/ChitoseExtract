@@ -1,10 +1,14 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from config_file import DEFAULT_CONFIG
 from dlrenamer.runner import create_renamer_from_dict
 from renamer import detect_rjcode_wrap_style, format_rjcode_replacement
+from renamer_preview import SAMPLE_PREVIEW_METADATA
+from template_logic import resolve_rename_template
 from scraper.rjcode_locales import (
-    classify_workno_locale,
     collect_rjcodes_by_locale,
     normalize_display_locales,
     translation_lang_to_locale,
@@ -261,6 +265,44 @@ class TestRenamerAltRjcodeIntegration(unittest.TestCase):
         self.assertEqual(errors, [])
         name = renamer.preview_folder_name(metadata)
         self.assertEqual(name, '[M] test [RJ01256505][RJ01256556]')
+
+    def test_locale_fields_rename_in_order_and_skip_missing_locale(self):
+        template = '(rjcode_zh_cn) work_name [rjcode_zh_tw][rjcode_ja_jp]'
+        exec_template, strip_rj = resolve_rename_template(template)
+        self.assertEqual(exec_template, template)
+        self.assertFalse(strip_rj)
+
+        renamer, errors = create_renamer_from_dict({
+            'renamer_template': exec_template, 'renamer_make_folder_icon': False,
+        })
+        self.assertEqual(errors, [])
+        metadata = {
+            **SAMPLE_PREVIEW_METADATA,
+            'work_name': 'fixture',
+            'rjcodes_by_locale': {'ja_jp': 'RJ01256505', 'zh_cn': 'RJ01256556'},
+        }
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'RJ01256556'
+            source.mkdir()
+            (source / 'keep.txt').write_text('fixture', encoding='utf-8')
+            with patch.object(renamer, '_resolve_rj_metadata', return_value=('RJ01256556', metadata)):
+                renamed = renamer.rename(str(source))
+            expected = Path(tmp) / '(RJ01256556) fixture [RJ01256505]'
+            self.assertEqual(renamed, [str(expected)])
+            self.assertEqual((expected / 'keep.txt').read_text(encoding='utf-8'), 'fixture')
+
+    def test_only_missing_locale_keeps_original_directory(self):
+        renamer, errors = create_renamer_from_dict({
+            'renamer_template': '[rjcode_zh_tw]', 'renamer_make_folder_icon': False,
+        })
+        self.assertEqual(errors, [])
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'RJ363096'
+            source.mkdir()
+            with patch.object(renamer, '_resolve_rj_metadata',
+                              return_value=('RJ363096', SAMPLE_PREVIEW_METADATA)):
+                self.assertEqual(renamer.rename(str(source)), [])
+            self.assertTrue(source.is_dir())
 
     def test_detect_wrap_style(self):
         self.assertEqual(detect_rjcode_wrap_style('[rjcode] work_name'), 'square')

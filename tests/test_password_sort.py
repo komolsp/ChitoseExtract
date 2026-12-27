@@ -7,6 +7,7 @@ from unittest import mock
 import task_runner
 from password import (
     Password,
+    latest_added_passwords,
     prioritize_latest_hits,
     read_password,
     sort_passwords,
@@ -19,7 +20,7 @@ class PasswordSortTests(unittest.TestCase):
     def test_password_file_round_trip_preserves_metadata(self):
         items = [
             Password('密碼', '2026-08-01', 3, '2026-08-20'),
-            Password('plain', '2026-08-02', 0, ''),
+            Password('plain', '2026-08-02 18:45', 0, ''),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'password.txt')
@@ -34,7 +35,7 @@ class PasswordSortTests(unittest.TestCase):
                 ],
                 [
                     ('密碼', '2026-08-01', 3, '2026-08-20'),
-                    ('plain', '2026-08-02', 0, ''),
+                    ('plain', '2026-08-02 18:45', 0, ''),
                 ],
             )
             self.assertFalse(os.path.exists(path + '.tmp'))
@@ -61,14 +62,14 @@ class PasswordSortTests(unittest.TestCase):
     def test_default_password_date_is_evaluated_for_each_instance(self):
         with mock.patch('password.datetime.datetime') as mocked_datetime:
             mocked_datetime.now.side_effect = [
-                datetime(2026, 8, 15),
-                datetime(2026, 8, 16),
+                datetime(2026, 8, 15, 9, 5, 58),
+                datetime(2026, 8, 15, 9, 6, 1),
             ]
             first = Password('first')
             second = Password('second')
 
-        self.assertEqual(first.add_date, '2026-08-15')
-        self.assertEqual(second.add_date, '2026-08-16')
+        self.assertEqual(first.add_date, '2026-08-15 09:05')
+        self.assertEqual(second.add_date, '2026-08-15 09:06')
 
     def test_newer_password_is_preferred_over_more_hits(self):
         older_popular = Password('older', '2026-08-03', 100, '2026-08-04')
@@ -77,6 +78,19 @@ class PasswordSortTests(unittest.TestCase):
         result = sort_passwords([older_popular, newer_unused])
 
         self.assertEqual([item.password for item in result], ['newer', 'older'])
+
+    def test_most_recent_minute_takes_priority_over_legacy_dates_and_hits(self):
+        items = [
+            Password('legacy', '2026-08-04', 200),
+            Password('earlier', '2026-08-04 09:05', 100),
+            Password('latest', '2026-08-04 09:45'),
+            Password('same-minute', '2026-08-04 09:45', 2),
+        ]
+        self.assertEqual(
+            [item.password for item in sort_passwords(items)],
+            ['same-minute', 'latest', 'earlier', 'legacy'],
+        )
+        self.assertEqual(latest_added_passwords(items), ('same-minute', 'latest'))
 
     def test_hit_count_breaks_tie_for_same_add_date(self):
         lower_hits = Password('lower', '2026-08-04', 2, '2026-08-04')
@@ -129,7 +143,7 @@ class PasswordSortTests(unittest.TestCase):
         with mock.patch.object(task_runner, 'passwords', [older, newer]):
             task_runner._prepare_zip_for_unzip(archive)
 
-        self.assertEqual(archive.pw_list[:3], ['archive', 'older', 'newer'])
+        self.assertEqual(archive.pw_list[:3], ['newer', 'archive', 'older'])
 
     def test_prepare_zip_keeps_task_note_ahead_of_library(self):
         older = Password('older', '2026-08-03', 100, '2026-08-04')
@@ -141,7 +155,7 @@ class PasswordSortTests(unittest.TestCase):
             task_runner._prepare_zip_for_unzip(archive)
 
         self.assertEqual(
-            archive.pw_list[:4], ['one-off', 'archive', 'older', 'newer'],
+            archive.pw_list[:4], ['one-off', 'newer', 'archive', 'older'],
         )
 
     def test_prepare_zip_reuses_current_scan_after_library_reorder(self):
@@ -150,6 +164,7 @@ class PasswordSortTests(unittest.TestCase):
             with open(path, 'wb') as fh:
                 fh.write(b'7z\xbc\xaf\x27\x1c' + b'\x00' * 16)
             archive = Zip(path, ['secret'])
+            archive.prioritize_passwords(('latest',))
             archive.file_list = ['inner.zip']
             archive.compression_ratio_info = {'encrypted': True}
             archive.mark_namelist_scanned('secret')
@@ -163,6 +178,28 @@ class PasswordSortTests(unittest.TestCase):
             self.assertTrue(archive.is_namelist_current())
             self.assertEqual(archive.namelist_password(), 'secret')
             self.assertFalse(archive.is_extract_password_verified())
+
+    def test_new_password_moves_ahead_of_cached_result_before_extraction(self):
+        archive = Zip('RJ123456.7z', ['old-key'])
+        archive.set_note('one-off')
+        archive.prioritize_passwords(('old-key',))
+        archive.file_list = ['inner.zip']
+        archive.compression_ratio_info = {'encrypted': True}
+        archive.mark_namelist_scanned('old-key')
+        archive.mark_extract_password_verified('old-key')
+        items = [
+            Password('old-key', '2026-08-01 09:05', 20, '2026-08-02'),
+            Password('new-key', '2026-08-01 09:06'),
+        ]
+
+        with mock.patch.object(task_runner, 'passwords', items):
+            task_runner._prepare_zip_for_unzip(archive)
+
+        self.assertFalse(archive.is_namelist_current())
+        self.assertFalse(archive.is_extract_password_verified())
+        self.assertEqual(
+            archive.pw_list, ['one-off', 'new-key', 'RJ123456', 'old-key'],
+        )
 
     def test_restore_without_volume_rename_keeps_current_scan(self):
         with tempfile.TemporaryDirectory() as tmp:

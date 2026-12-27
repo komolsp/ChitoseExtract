@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import task_runner
-from gui import _format_run_status_summary
+from workflow_status import row_status
 from timeline import Archive, Timeline
 from zip import Zip
 
@@ -46,10 +46,9 @@ class ScanFailureStatusTests(unittest.TestCase):
         self.assertEqual(added, 0)
         self.assertEqual(len(task_runner.timelines), 1)
         self.assertEqual(timeline.get_current_record().ops, 'scan_failed')
-        self.assertEqual(
-            _format_run_status_summary(task_runner.timelines),
-            ('未发现可解压文件', '请检查分卷是否完整或文件名是否被改动', ''),
-        )
+        state, detail, failed = row_status(task_runner, task_runner.timelines)
+        self.assertEqual(state, '未发现可解压文件')
+        self.assertTrue(failed)
 
     def test_scan_failure_can_be_retried_after_files_are_fixed(self):
         with tempfile.TemporaryDirectory() as tmp:

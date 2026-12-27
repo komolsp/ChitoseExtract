@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import os
+import file_safety
 import re
+import stat
+from contextlib import contextmanager
 
-from enum import Enum
+from pathlib import Path, PureWindowsPath
+from tempfile import TemporaryDirectory
 
 import file_ops
 import archive_registry
+import zip_wz_aes
+from workflow_pause import pause_checkpoint
+from file_type_detection import FileType, inspect_path, volume_candidate
 from archive_recognition import (
     ArchiveRecognition,
     RecognitionContext,
     recognize_archive,
+    ArchiveRecognitionCache,
+    ExtractBackend,
+    ArchiveEncryption,
 )
 from seven_z_driver import (
     SevenZDriver,
@@ -20,14 +30,9 @@ from seven_z_driver import (
     UnzipError,
     is_password_error_message,
 )
-from unzip_process_pool import ProcessResourceManager
+from unzip_process_pool import ProcessResourceManager, run_archive_batches
 
 from zip import Zip
-
-
-class Prefix(Enum):
-    PASSWORD_COLLISION = 'PC_'
-    UNZIP = 'unzip_'
 
 
 # 套娃内层加密包扫描时，先用 7z l 快速试探的密码数量上限（RJ/备注/文件名优先）
@@ -37,15 +42,56 @@ NESTED_PASSWORD_PROBE_LIMIT = 16
 class Unzipper():
 
     def __init__(self, logger, resource_manager: ProcessResourceManager, seven_z_path=None,
-                 seven_z_mmt: int = 0):
+                 on_volume_group=None, recognitions=None, on_stage=None):
+        self.on_stage = on_stage
         self.logger = logger
-        self.driver = SevenZDriver(seven_z_path, mmt=seven_z_mmt) if seven_z_path else SevenZDriver(mmt=seven_z_mmt)
+        self.driver = SevenZDriver(seven_z_path)
 
         self.resource = resource_manager
-        self.progress_ui = None
+        self._staged_siblings = {}
+        self.on_volume_group = on_volume_group
+        self.recognitions = recognitions if recognitions is not None else ArchiveRecognitionCache()
 
-    def set_seven_z_mmt(self, mmt: int):
-        self.driver.mmt = max(0, int(mmt or 0))
+    def recognize_path(self, path, context=RecognitionContext.TOP_LEVEL):
+        cache = getattr(self, 'recognitions', None)
+        if cache is None:
+            return recognize_archive(path, context=context)
+        return cache.get(path, context)
+
+    def inspect_input_tree(self, path, *, depth=0, max_depth=8):
+        """Read file facts for the queue without writing, extracting or testing keys."""
+        from volume.rename import current_path_for_drag
+
+        pause_checkpoint()
+        path = current_path_for_drag(path) or path
+        context = RecognitionContext.NESTED if depth else RecognitionContext.TOP_LEVEL
+        if not os.path.isdir(path):
+            result = self.recognize_path(path, context)
+            detected = result.file_type
+            if result.is_volume or (detected and detected.kind != 'package' and volume_candidate(path)):
+                detected = inspect_path(path, volumes=True)
+            yield path, result, detected
+            return
+
+        detected = inspect_path(path)
+        if detected.kind != 'directory':
+            yield path, None, detected
+            return
+        if depth > max_depth:
+            return
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if file_safety.is_link(entry.path):
+                        continue
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    if not is_dir and entry.is_dir():
+                        continue
+                    yield from self.inspect_input_tree(
+                        entry.path, depth=depth + int(is_dir), max_depth=max_depth,
+                    )
+        except OSError:
+            yield path, None, FileType('error')
 
     def _namelist_strategies(self, zip: Zip, is_volume: bool):
         from volume.resolver import is_standard_volume_group
@@ -65,6 +111,9 @@ class Unzipper():
 
     def _reject_covered_namelist(self, zip: Zip, covered: bool) -> bool:
         """标准压缩包禁止接受 covered 策略的伪列目录结果。"""
+        recognition = zip.current_recognition()
+        if recognition and recognition.payload:
+            return False
         return covered and not file_ops.should_allow_covered_open_strategy(
             zip.path, zip.extension or '',
         )
@@ -146,6 +195,8 @@ class Unzipper():
 
     def _can_accept_partial_inner_extract(self, zip: Zip, msg: str, *, verified: bool) -> bool:
         """外层密码已被可靠验证，仅内层加密项解压报错。"""
+        if zip.compression_ratio_info.get('verify_during_extract'):
+            return False
         if self._namelist_password_needs_extract_confirmation(zip):
             # ZIP 使用错误密码通常也能列出目录，不能把目录扫描状态当作验密成功。
             return False
@@ -153,6 +204,12 @@ class Unzipper():
             return False
         password = zip.namelist_password()
         return bool(password)
+
+    @staticmethod
+    def _needs_fragment_check(zip):
+        recognition = zip.current_recognition()
+        # A validated byte range is extracted as a real archive, not with -t#.
+        return zip.covered and not (recognition and recognition.payload)
 
     def _extract_is_wrong_password_garbage(self, output_path: str) -> bool:
         """加密包在错误密码/隐写模式下解出的纯碎片垃圾。"""
@@ -184,28 +241,30 @@ class Unzipper():
         strategies = self._namelist_strategies(zip, is_volume)
         original_passwords = list(zip.pw_list)
 
+        def get_namelist(password, format_type, covered):
+            options = dict(
+                compress_file=compress, password=password, covered=covered,
+                format_type=format_type, recognition=zip.current_recognition(),
+            )
+            try:
+                return self.driver.get_namelist(jap=zip.jap, **options)
+            except JapDecodeError:
+                zip.jap = True
+                return self.driver.get_namelist(jap=True, **options)
+
         if zip.file_list and zip.pw_list:
             password = zip.pw_list[0]
             for format_type, covered in strategies:
                 try:
-                    namelist, info = self.driver.get_namelist(
-                        compress_file=compress,
-                        password=password,
-                        jap=zip.jap,
-                        covered=covered,
-                        format_type=format_type,
-                        recognition=zip.current_recognition(),
-                    )
+                    namelist, info = get_namelist(password, format_type, covered)
                 except GetNamelistError as err:
-                    if 'Wrong password' in err.error_info:
+                    if is_password_error_message(err.error_info):
                         break
-                    continue
-                except JapDecodeError:
-                    zip.jap = True
                     continue
                 if namelist:
                     if self._reject_covered_namelist(zip, covered):
                         continue
+                    zip.file_list = list(dict.fromkeys(namelist))
                     zip.compression_ratio_info = info
                     zip.apply_open_result(
                         format_type,
@@ -223,25 +282,15 @@ class Unzipper():
         for password in zip.pw_list:
             for format_type, covered in strategies:
                 try:
-                    namelist, info = self.driver.get_namelist(
-                        compress_file=compress,
-                        password=password,
-                        jap=zip.jap,
-                        covered=covered,
-                        format_type=format_type,
-                        recognition=zip.current_recognition(),
-                    )
+                    namelist, info = get_namelist(password, format_type, covered)
                 except GetNamelistError as err:
                     if 'Wrong password' in err.error_info:
                         break
                     continue
-                except JapDecodeError:
-                    zip.jap = True
-                    continue
                 if namelist:
                     if self._reject_covered_namelist(zip, covered):
                         continue
-                    zip.file_list = list(set(namelist))
+                    zip.file_list = list(dict.fromkeys(namelist))
                     zip.compression_ratio_info = info
                     zip.apply_open_result(
                         format_type,
@@ -256,42 +305,16 @@ class Unzipper():
                     return True
         return False
 
-    def _volume_can_multiprocess(self, zip: Zip, size: float,
-                                 thread_threshold_mb: float,
-                                 thread_compression_ratio: float) -> bool:
-        if zip.covered or not zip.file_list or len(zip.file_list) <= 1:
-            return False
-        if zip.compression_ratio_info.get('encrypted'):
-            return False
-        avg_size = size / len(zip.file_list)
-        if avg_size > 200:
-            return True
-        return (avg_size > thread_threshold_mb
-                and zip.compression_ratio_info.get('compression_ratio', 0)
-                > thread_compression_ratio)
+    def _stage(self, text):
+        if getattr(self, 'on_stage', None):
+            self.on_stage(text)
 
     def _emit_unzip_progress(self, current: int, total: int):
         if total <= 0:
             total = 1
         current = min(max(current, 0), total)
+        self._stage(f'解压中 {current}/{total}')
         self.resource.log_queue.put(('unzip', f'解压中 {current}/{total}'))
-
-    def _will_use_single_operation_unzip(self, zip: Zip, size: float,
-                                         thread_threshold_mb: float,
-                                         thread_compression_ratio: float) -> bool:
-        """整包一次解压（进度显示为 0/1 → 1/1）。"""
-        file_count = len(zip.file_list)
-        if file_count <= 1 or zip.covered:
-            return True
-        if zip.compression_ratio_info.get('encrypted'):
-            return True
-        avg_size = size / file_count
-        if avg_size > 200:
-            return False
-        if (avg_size > thread_threshold_mb
-                and zip.compression_ratio_info.get('compression_ratio', 0) > thread_compression_ratio):
-            return False
-        return True
 
     def _confirm_standard_encrypted_password(
         self,
@@ -302,28 +325,34 @@ class Unzipper():
         covered: bool,
         format_type: str | None,
         encrypted: bool,
+        member: str | None = None,
     ) -> bool:
-        """仅在目录可被错密码读取的加密包上保留全包 7z t 强校验。"""
+        """不能隔离验证的加密包保留独立测试。"""
         if not encrypted:
             return True
+        if not password and zip.is_format('rar'):
+            return False
+        recognition = zip.current_recognition()
         ext = (zip.extension or os.path.splitext(compress_file)[1]).lower()
         is_zip = zip.is_format('zip') or file_ops.zip_has_encrypted_entries(
             compress_file,
         )
         if is_zip:
-            # ZIP（包括改名后缀、AES/传统加密及分卷）常可在无密码时列出目录；
-            # 此处只排除空密码，不做全包 7z t。正式解压会按候选密码
-            # 依次尝试，并以 7-Zip 的退出码完成最终校验，避免整包读取两次。
-            return bool(password)
+            if not password or member is None or covered:
+                return bool(password)
+            ok, _message = self.driver.test_archive(
+                compress_file, password, zip.jap, covered, format_type,
+                recognition, member=member,
+            )
+            return ok
         if (
             zip.is_format('7z')
             and zip.password_probe_info.get('content_only_encryption') is False
         ):
-            # 头部加密 7z 已由独立错密码探针确认：错密码无法列目录。
+            # 已识别加密目录头，或已通过独立目录探针确认需要密码。
             # 此处只保留非空候选，最终正确性仍由随后的完整 7z x + CRC 决定，
             # 避免先 7z t、再 7z x 对大包做两次全量读取。
             return bool(password)
-        recognition = zip.current_recognition()
         is_direct_known_archive = bool(
             recognition
             and recognition.is_direct_archive
@@ -335,6 +364,7 @@ class Unzipper():
         ):
             return True
         if ext in ('.7z', '.rar', '.zip') or is_direct_known_archive:
+            self._stage('正在整包校验')
             ok, _msg = self.driver.test_archive(
                 compress_file=compress_file,
                 password=password,
@@ -357,15 +387,10 @@ class Unzipper():
         if probe:
             zip.compression_ratio_info['manual_7z_probe'] = probe
 
-    def _notify_manual_7z_status(self, zip: Zip, scan_path: str, probe: dict | None = None):
-        """特殊 7z 提示延后至任务全部结束后，由运行状态栏统一展示。"""
-        return
-
     def _passwords_for_load_namelist(
         self,
         zip: Zip,
         *,
-        password_probe_limit: int | None,
         scan_path: str,
     ) -> list[str] | None:
         """
@@ -387,8 +412,16 @@ class Unzipper():
             manual = zip.manual_password_candidates()
             if not manual:
                 self.logger.warning(self._MANUAL_7Z_LOG.format(os.path.normpath(scan_path)))
-                self._notify_manual_7z_status(zip, scan_path)
             return manual
+
+        # The recognizer already checked the directory range and CRC. Only skip
+        # the empty-password probe; listing and full extraction still run.
+        span = recognition.file_type.payload if recognition and recognition.file_type else None
+        if (is_direct_7z and span and span.encrypted_header and not recognition.is_volume
+                and not zip.covered and not zip.jap and len(zip.volumes or ()) <= 1):
+            zip.password_probe_info = {'header_password_required': True,
+                                       'content_only_encryption': False}
+            return None
 
         probe = self.driver.probe_content_encrypted_single_block(
             scan_path,
@@ -403,8 +436,22 @@ class Unzipper():
         self._mark_manual_password_7z(zip, probe)
         manual = zip.manual_password_candidates()
         self.logger.warning(self._MANUAL_7Z_LOG.format(os.path.normpath(scan_path)))
-        self._notify_manual_7z_status(zip, scan_path, probe)
         return manual
+
+    @staticmethod
+    def _independent_7z_files(archive, recognition, info, names):
+        # Defer only when we can verify every file after a single full extraction.
+        probe = archive.password_probe_info
+        if not (recognition and recognition.context is RecognitionContext.TOP_LEVEL
+                and recognition.actual_format == '7z' and recognition.is_direct_archive
+                and not recognition.payload and not recognition.is_volume
+                and len(archive.volumes or ()) <= 1 and not archive.covered
+                and probe.get('content_only_encryption') and probe.get('solid') is False
+                and info.get('selective') and info.get('all_files_encrypted')
+                and len(names) > 1 and probe.get('blocks') == len(names)):
+            return False
+        blocks = [block for _, size, block in info['batch_entries'] if size is not None]
+        return len(blocks) == len(names) == len(set(blocks)) and all(blocks)
 
     def load_namelist(self, zip: Zip, *, password_probe_limit: int | None = None):
         from volume.probe import try_expand_volumes
@@ -413,9 +460,11 @@ class Unzipper():
             return True
 
         scan_path = zip.path
+        self._stage('正在读取目录')
         manual_passwords = self._passwords_for_load_namelist(
-            zip, password_probe_limit=password_probe_limit, scan_path=scan_path,
+            zip, scan_path=scan_path,
         )
+        plain_listing = zip.password_probe_info.pop('plain_listing', None)
         if manual_passwords is not None:
             if not manual_passwords:
                 return False
@@ -428,9 +477,39 @@ class Unzipper():
             and recognition.is_direct_archive
             and any(zip.is_format(fmt) for fmt in ('zip', '7z', 'rar'))
         )
-        if file_ops.is_standard_archive_file(zip.path) or is_direct_known_archive:
-            ext = (zip.extension or '').lower()
-            if zip.is_format('7z') or zip.is_format('rar'):
+        # Reuse only the identical, successful empty-password 7z listing.
+        # Consume it once so encoding retries and alternate strategies run normally.
+        reuse_listing = (
+            plain_listing and is_direct_known_archive and zip.is_format('7z')
+            and not recognition.password_required and not recognition.payload
+            and not recognition.is_volume and len(zip.volumes or ()) <= 1
+            and not zip.covered and self._namelist_strategies(zip, False)[:1] == [(zip.format_type, False)]
+        )
+        content_listing = zip.password_probe_info.pop('content_listing', None)
+        if content_listing:
+            self._stage('正在检查加密信息')
+        elif zip.password_probe_info.get('header_password_required') or zip.container_requires_password():
+            self._stage('正在验证密码')
+        aes_match = None
+        if reuse_listing:
+            passwords.insert(0, '')
+        elif recognition and recognition.backend is ExtractBackend.WZ_AES:
+            if not passwords:
+                return False
+            try:
+                aes_match = zip_wz_aes.match_password(scan_path, passwords)
+            except zip_wz_aes.WzAesZipError:
+                return False
+            if aes_match is None:
+                return False
+            passwords = [aes_match] + [password for password in passwords if password != aes_match]
+        elif (recognition and recognition.encryption is ArchiveEncryption.ZIP_CRYPTO
+              and recognition.is_direct_archive and not recognition.is_volume):
+            passwords = [pw for pw in passwords if pw]
+        elif recognition and recognition.skips_password_probes:
+            passwords = ['']
+        elif file_ops.is_standard_archive_file(zip.path) or is_direct_known_archive:
+            if zip.is_format('7z') or (zip.is_format('rar') and zip.container_requires_password()):
                 passwords = [pw for pw in passwords if pw]
             elif '' not in passwords:
                 passwords.insert(0, '')
@@ -443,6 +522,7 @@ class Unzipper():
         compression_ratio_info = {}
         matched_password = None
         scan_anchor = zip.path
+        list_error = None
         for _expand_retry in range(3):
             namelist = []
             compression_ratio_info = {}
@@ -451,7 +531,7 @@ class Unzipper():
             scan_volumes = zip.volumes[:1] if is_volume else zip.volumes
             expanded = False
             for volume in scan_volumes:
-                for password in passwords:
+                for password in (aes_match,) if aes_match else passwords:
                     wrong_password = False
                     volume_namelist = []
                     strategy_ratio_info = {}
@@ -459,13 +539,18 @@ class Unzipper():
                         retry = True
                         while retry:
                             try:
+                                options = {'listing_output': plain_listing} if reuse_listing else {}
+                                if (content_listing and not covered and not is_volume
+                                        and format_type == zip.format_type and not zip.jap):
+                                    options['listing_output'] = content_listing
+                                reuse_listing = False
                                 volume_namelist, strategy_ratio_info = self.driver.get_namelist(
                                     compress_file=volume,
                                     password=password,
                                     jap=zip.jap,
                                     covered=covered,
                                     format_type=format_type,
-                                    recognition=zip.current_recognition(),
+                                    recognition=zip.current_recognition(), **options,
                                 )
                             except GetNamelistError as err:
                                 if 'Wrong password' in err.error_info:
@@ -489,6 +574,8 @@ class Unzipper():
                                         )
                                     )
                                     expanded = True
+                                if list_error is None:
+                                    list_error = err.error_info
                                 retry = False
                                 break
                             except JapDecodeError:
@@ -498,16 +585,34 @@ class Unzipper():
                                     volume_namelist = []
                                     retry = False
                                     continue
-                                if volume_namelist and not self._confirm_standard_encrypted_password(
-                                    zip,
-                                    volume,
-                                    password,
-                                    covered=covered,
-                                    format_type=format_type,
+                                # For a single encrypted member, 7z t would decode the
+                                # entire payload. Verify once in a private extraction directory.
+                                defer = (
+                                    password and not covered and not is_volume and not zip.jap
+                                    and recognition and recognition.is_direct_archive
+                                    and len(volume_namelist) == 1
+                                    and strategy_ratio_info.get('encrypted_member')
+                                    and (recognition.encryption is ArchiveEncryption.ZIP_CRYPTO
+                                         or (zip.is_format('7z') and bool(content_listing)))
+                                )
+                                if (password and content_listing and not is_volume and not covered
+                                        and not zip.jap and self._independent_7z_files(
+                                            zip, recognition, strategy_ratio_info, volume_namelist)):
+                                    defer = True
+                                    strategy_ratio_info['require_full_manifest'] = True
+                                if defer:
+                                    strategy_ratio_info['verify_during_extract'] = True
+                                elif volume_namelist and not self._confirm_standard_encrypted_password(
+                                    zip, volume, password, covered=covered, format_type=format_type,
                                     encrypted=bool(strategy_ratio_info.get('encrypted')),
+                                    member=strategy_ratio_info.get('encrypted_member'),
                                 ):
                                     volume_namelist = []
                                     retry = False
+                                    if (recognition and recognition.is_direct_archive and not is_volume
+                                            and not covered and format_type == recognition.actual_format):
+                                        wrong_password = True
+                                        break
                                     continue
                                 zip.apply_open_result(
                                     format_type,
@@ -565,15 +670,24 @@ class Unzipper():
                 rj = re.compile(r'[RBV]J(\d{6}|\d{8})(?!\d+)').search(namelist[0].upper())
                 if rj and rj.group() not in passwords:
                     passwords.insert(0, rj.group())
+            if compression_ratio_info.get('verify_during_extract'):
+                passwords = list(dict.fromkeys([*passwords, *self._ordered_password_candidates(zip)]))
             zip.pw_list = passwords
             zip.file_list = namelist
             zip.compression_ratio_info = compression_ratio_info
             zip.mark_namelist_scanned(matched_password)
-            if compression_ratio_info.get('encrypted') and matched_password:
+            if compression_ratio_info.get('verify_during_extract'):
+                self.logger.info('目录已读取，密码将在完整解压时验证 [%s]', zip.path)
+            elif compression_ratio_info.get('encrypted') and matched_password:
                 self.logger.info(
                     '密码候选已匹配，等待完整解压校验： [{}]'.format(zip.path),
                 )
             return True
+        if list_error:
+            if recognition and recognition.payload:
+                self.logger.warning('隐写压缩包目录读取失败 [%s]：%s', zip.path, list_error)
+            else:
+                self.logger.debug('档案目录读取失败 [{}]：{}'.format(zip.path, list_error))
         return False
 
     @staticmethod
@@ -581,10 +695,7 @@ class Unzipper():
         if zip.requires_manual_password():
             ordered = zip.manual_password_candidates()
         else:
-            ordered = []
-            for pw in zip.pw_list:
-                if pw and pw not in ordered:
-                    ordered.append(pw)
+            ordered = list(dict.fromkeys(pw for pw in zip.pw_list if pw))
         if limit is not None and limit > 0:
             return ordered[:limit]
         return ordered
@@ -598,38 +709,82 @@ class Unzipper():
         return self.load_namelist(zip)
 
     def unzip(self, zip: Zip, output_path, thread_threshold_mb, thread_compression_ratio):
+        zip.partial_error = None
+        if zip.recognition and zip.recognition.payload and not zip.current_recognition():
+            self.logger.error('压缩载体已变更，请重新检测：%s', zip.path)
+            return None
         if zip.volumes and len(zip.volumes) > 1:
             from volume.rename import resolve_volume_paths_on_disk
+            from volume.resolver import missing_rar_part
             synced = resolve_volume_paths_on_disk(list(zip.volumes))
             if synced != zip.volumes:
                 zip.volumes = synced
                 zip.path = synced[0]
                 zip.invalidate_namelist_scan()
+            missing = missing_rar_part(zip.volumes)
+            if missing is not None:
+                self.logger.error('RAR 分卷缺少第 %s 卷，补齐后重试：[%s]', missing, zip.path)
+                return None
         size = 0
         if zip.volumes:
             for volume in zip.volumes:
                 if not os.path.isfile(volume):
-                    self.logger.info(
+                    self.logger.error(
                         '  分卷文件不存在，跳过解压 [{}]'.format(volume),
                     )
                     return None
                 size += os.path.getsize(volume) / (1024 * 1024)
         self.logger.debug('尝试解压[{}]'.format(zip.path))
-        single_op = self._will_use_single_operation_unzip(
-            zip, size, thread_threshold_mb, thread_compression_ratio)
-        if single_op:
-            self._emit_unzip_progress(0, 1)
-
-        # 已取得目录密码候选：优先整包解压，并由退出码完成真正的密码验证。
-        if zip.is_namelist_current() and zip.pw_list:
+        self._emit_unzip_progress(0, 1)
+        staged = self._staged_siblings.pop(zip.path, None)
+        if staged and staged[1].matches_current_file(zip.path) and not os.path.lexists(output_path):
+            pause_checkpoint()
+            try:
+                staged[0].rename(output_path)
+            except OSError as err:
+                self.logger.warning('无法提交同层内包的产物，将单独解压 [%s]：%s', zip.path, err)
+            else:
+                zip.pw_list = ['']
+                self._emit_unzip_progress(1, 1)
+                return output_path
+        if (
+            len(zip.volumes or ()) > 1 and zip.is_format('rar')
+            and zip.is_namelist_current() and not zip.container_requires_password()
+        ):
             if self.single_threaded_unzip(zip, output_path, known_password=True):
                 return output_path
+            return None
+
+        if (
+            not zip.is_namelist_current() and zip.container_requires_password()
+            and self._encrypted_7z_opted_in(zip, zip.current_recognition())
+            and not self.load_namelist(zip)
+        ):
+            self.logger.error('内层 7z 目录读取或密码验证失败 [%s]', zip.path)
+            return None
+
+        if zip.is_namelist_current() and zip.pw_list:
+            batches = self._plan_archive_batches(zip, size, thread_threshold_mb, thread_compression_ratio)
+            if batches and not os.path.lexists(output_path):
+                if self._extract_archive_batches(zip, output_path, batches):
+                    return output_path
+                if not zip.is_namelist_current():
+                    return None
+                self.logger.info('分批解压已停止，改用整包解压 [%s]', zip.path)
+                self._emit_unzip_progress(0, 1)
+            if self.single_threaded_unzip(zip, output_path, known_password=True):
+                return output_path
+            deferred = zip.compression_ratio_info.get('verify_during_extract')
             zip.invalidate_namelist_scan()
+            if deferred:
+                # All candidates, including those beyond the nested scan limit,
+                # have already been tried in isolated directories.
+                return None
 
         # 加密包：7z l + 7z t 找密码，禁止 password_collision 逐文件试探（极慢）
         if zip.container_requires_password():
             if not self._resolve_encrypted_password(zip):
-                self.logger.info(
+                self.logger.error(
                     " 文件[' {} ']解压失败,无匹配的解压码".format(zip.path)
                 )
                 return None
@@ -653,27 +808,8 @@ class Unzipper():
                 '  分卷组解压 [' + '],['.join(zip.volumes) + ']',
             )
             if not self._resolve_password_with_namelist(zip):
-                self.logger.info(f" 文件[' {zip.path} ']解压失败,无匹的解压码")
+                self.logger.error(f" 文件[' {zip.path} ']解压失败,无匹配的解压码")
                 return None
-            if self._volume_can_multiprocess(
-                    zip, size, thread_threshold_mb, thread_compression_ratio):
-                self.logger.info(f"  分卷组多进程逐文件解压 [' {zip.path} ']")
-                try:
-                    password = self.password_collision(zip, output_path)
-                except NoFile2ProcessError:
-                    if not self.single_threaded_unzip(zip, output_path, known_password=True):
-                        return None
-                    return output_path
-                if not password:
-                    self.logger.info(f" 文件[' {zip.path} ']解压失败,无匹的解压码")
-                    return None
-                if len(zip.file_list) == 1 and not zip.covered:
-                    self._emit_unzip_progress(1, 1)
-                    self.logger.info(f" 文件[' {zip.path} ']解压完成")
-                elif not self.multi_threaded_unzip(zip, output_path):
-                    if not self.single_threaded_unzip(zip, output_path, known_password=True):
-                        return None
-                return output_path
             if not self.single_threaded_unzip(zip, output_path, known_password=True):
                 return None
             return output_path
@@ -683,8 +819,6 @@ class Unzipper():
             # 被放入任务队列等待手动补充密码），没有具体文件名可做局部密码试探，
             # 直接对整个压缩包逐个尝试密码。
             self.logger.debug(f'文件[{zip.path}]文件列表未知，改用整包解压逐个尝试密码')
-            if not single_op:
-                self._emit_unzip_progress(0, 1)
             if not self.single_threaded_unzip(zip, output_path):
                 return None
             return output_path
@@ -693,25 +827,16 @@ class Unzipper():
             password = self.password_collision(zip, output_path)
         except NoFile2ProcessError:
             self.logger.debug('文件[{}]中含有特殊字符无法逐个解压，使用单进程完整解压'.format(zip.path))
-            if not single_op:
-                self._emit_unzip_progress(0, 1)
             if not self.single_threaded_unzip(zip, output_path):
                 return None
         else:
-            if not password:
-                self.logger.info(f" 文件[' {zip.path} ']解压失败,无匹的解压码")
+            if password is None:
+                self.logger.error(f" 文件[' {zip.path} ']解压失败,无匹配的解压码")
                 return None
             elif len(zip.file_list) == 1 and not zip.covered:
                 # 单文件普通压缩包：password_collision 已解压该文件，无需再跑完整解压。
                 self._emit_unzip_progress(1, 1)
                 self.logger.info(f" 文件[' {zip.path} ']解压完成")
-            elif not zip.compression_ratio_info["encrypted"] and \
-                    (size / len(zip.file_list) > 200 or (size / len(zip.file_list) > thread_threshold_mb and zip.compression_ratio_info[
-                         "compression_ratio"] > thread_compression_ratio)):  # 判断压缩文件加密、平均文件size、文件压缩率
-                # 由于前置过滤的存在，计算并不完全准确
-                self.logger.info(f" 使用多线程解压 [' {zip.path} ']")
-                if not self.multi_threaded_unzip(zip, output_path):
-                    return None
             else:
                 self.logger.info(f"{size}MB/{len(zip.file_list)} Files "
                                  f"压缩率： {zip.compression_ratio_info.get('compression_ratio')} "
@@ -743,6 +868,8 @@ class Unzipper():
         else:
             password_candidates = list(zip.pw_list)
 
+        if not zip.compression_ratio_info.get('selective', True):
+            raise NoFile2ProcessError("目录条目无法精确选择，改用整包解压")
         first_file = self._password_probe_member(zip)
         for password in password_candidates:
             args = [
@@ -772,7 +899,7 @@ class Unzipper():
                     return self.password_collision(zip, output_path)
                 continue
             if returncode == 0:
-                if self._extract_is_wrong_password_garbage(output_path):
+                if self._needs_fragment_check(zip) and self._extract_is_wrong_password_garbage(output_path):
                     self.logger.debug(
                         '密码试探产出碎片垃圾，已跳过：{} [{}]'.format(
                             os.path.normpath(zip.path), password,
@@ -797,7 +924,8 @@ class Unzipper():
 
     @staticmethod
     def _password_probe_member(zip: Zip) -> str:
-        if zip.covered:
+        recognition = zip.current_recognition()
+        if zip.covered and not (recognition and recognition.payload):
             return '2.zip'
         first_file = zip.file_list[0]
         if not zip.is_format('zip') or len(zip.volumes or []) > 1:
@@ -821,62 +949,381 @@ class Unzipper():
             if path
         )
 
-    def multi_threaded_unzip(self, zip: Zip, output_path):
-        list_id = Prefix.UNZIP.value + zip.name
-        file_list = zip.file_list
-        password = zip.pw_list[0]
-        total = len(file_list)
-        self.resource.set_list_total(list_id, total)
-        self._emit_unzip_progress(1, total)
-        progress = 1
-        for file in file_list[1:]:
-            args = [
-                zip.path,
-                output_path,
-                password,
-                file,
-                zip.jap,
-                zip.covered,
-                zip.format_type,
-                zip.current_recognition(),
-            ]
+    @contextmanager
+    def stage_nested_siblings(self, work_root, archives):
+        max_workers = min(self.resource.max_workers, 4)
+        if max_workers < 2 or 'nested_zip' not in self.resource.parallel_formats:
+            yield
+            return
+        eligible = []
+        targets = set()
+        for archive in archives:
+            recognition = archive.current_recognition()
+            if not (
+                recognition and recognition.skips_password_probes
+                and recognition.is_direct_archive and not archive.jap
+                and archive.is_namelist_current() and not archive.container_requires_password()
+                and archive.compression_ratio_info.get('batch_entries')
+            ):
+                continue
+            try:
+                size = os.path.getsize(archive.path)
+            except OSError:
+                continue
+            if size < 24 * 1024**2:
+                continue
+            roots = {
+                os.path.normcase(os.path.normpath(os.path.join(
+                    archive.father, name.replace('\\', '/').split('/')[0],
+                )))
+                for name, _, _ in archive.compression_ratio_info.get('batch_entries', ())
+            }
+            if targets & roots or any(os.path.lexists(path) for path in roots):
+                continue
+            targets.update(roots)
+            eligible.append((archive, recognition, size))
+        if (len(eligible) < 2
+                or sum(size for _, _, size in eligible) < 384 * 1024**2):
+            yield
+            return
 
-            self.resource.submit(list_id, self.driver.unzip, *args)
-            self.logger.debug(f"提交解压任务至进程池：{file} | {progress}/{len(file_list)} ")
-            progress += 1
+        try:
+            directory = TemporaryDirectory(prefix='.pk_siblings_', dir=Path(work_root).absolute().parent)
+        except OSError as err:
+            self.logger.warning('无法创建同层内包暂存目录，将逐个处理 [%s]：%s', work_root, err)
+            yield
+            return
+
+        with directory as temporary:
+            prepared = {}
+            groups = [[] for _ in range(min(max_workers, len(eligible)))]
+            for index, item in enumerate(eligible):
+                groups[index % len(groups)].append((index, *item))
+
+            def stage_group(_, group):
+                for index, archive, recognition, _size in group:
+                    pause_checkpoint()
+                    destination = Path(temporary) / str(index)
+                    destination.mkdir()
+                    code, message = self.driver.unzip(
+                        archive.path, str(destination), recognition=recognition,
+                        format_type=archive.format_type,
+                    )
+                    if code:
+                        raise UnzipError(message)
+                    prepared[archive.path] = (destination, recognition)
+
+            try:
+                self.logger.info('同层内包并行解压，%d 路，%d 个内包', len(groups), len(eligible))
+                run_archive_batches(groups, stage_group, lambda _: None)
+            except (EOFError, OSError, UnzipError) as err:
+                self.logger.warning('同层内包并行解压失败，恢复逐个处理：%s', err)
+                prepared.clear()
+            self._staged_siblings.update(prepared)
+            try:
+                yield
+            finally:
+                for path in prepared:
+                    self._staged_siblings.pop(path, None)
+
+    def _encrypted_7z_opted_in(self, zip, recognition):
+        return (
+            self.resource is not None and 'encrypted_7z' in self.resource.parallel_formats
+            and recognition and recognition.context is RecognitionContext.NESTED
+            and recognition.is_direct_archive and not recognition.is_volume
+            and len(zip.volumes or ()) <= 1 and zip.is_format('7z')
+        )
+
+    def _encrypted_7z_thread_budget(self, zip, recognition):
+        if not (
+            self._encrypted_7z_opted_in(zip, recognition)
+            and zip.compression_ratio_info.get('encrypted')
+            and zip.password_probe_info.get('header_password_required') is True
+            and zip.is_namelist_current() and zip.namelist_password()
+        ):
+            return 0
+        cpu_count = getattr(os, 'process_cpu_count', os.cpu_count)
+        return min(32, cpu_count() or 1)
+
+    def _plan_archive_batches(self, zip, size, threshold, ratio_threshold):
+        recognition = zip.current_recognition()
+        if zip.covered or zip.jap or recognition is None or recognition.payload:
+            return ()
+        is_zip = zip.is_format('zip')
+        is_aes = recognition.backend is ExtractBackend.WZ_AES and not recognition.is_volume
+        info = zip.compression_ratio_info
+        if not (is_zip or zip.is_format('7z')):
+            return ()
+        budget = self._encrypted_7z_thread_budget(zip, recognition)
+        if info.get('encrypted') and not (is_aes or budget >= 8):
+            return ()
+        if budget >= 8:
+            kind = 'encrypted_7z'
+        elif is_aes:
+            kind = 'aes_zip'
+        elif is_zip:
+            kind = 'split_zip' if len(zip.volumes or ()) > 1 else 'zip'
         else:
-            # 阻塞等待该任务组完成
-            progress = self.resource.list_progress[list_id]
-            self.logger.info(f"等待解压进程 | {progress}/{len(file_list)} ")
-            event = self.resource.list_events[list_id]
-            event.wait()
-            status = self.resource.list_status[list_id]
-            if status['completed']:
-                self.logger.info(
-                    f"解压完成： [' {zip.path} '] 密码： [' {password} '] ，删除源文件：{zip.del_after_unzip}")
-                return True
-            else:
-                self.logger.info(f" 文件[' {zip.path} ']解压失败,{status['error']}")
-                self.resource.cancel_list(list_id)
-                return False
+            kind = '7z'
+        if kind not in self.resource.parallel_formats:
+            return ()
+        entries = info.get('batch_entries') or ()
+        if zip.selected_members is not None:
+            entries = [entry for entry in entries if entry[0] in zip.selected_members]
+        if len(entries) < 2 or size < 384 or self.resource.max_workers < 2:
+            return ()
+        if size / len(entries) <= 200 and (
+            size / len(entries) < threshold or info.get('compression_ratio', 0) <= ratio_threshold
+        ):
+            return ()
+
+        units = {}
+        paths = set()
+        for name, unpacked, block in entries:
+            if unpacked is None or (not is_zip and not block):
+                # Whole-archive extraction preserves explicit directory and link metadata.
+                return ()
+            parts = name.replace('\\', '/').split('/')
+            if any(
+                not part or part != part.strip() or part.endswith('.') or '"' in part
+                or any(ord(char) < 32 or char in ':*?<>|' for char in part)
+                or PureWindowsPath(part).is_reserved()
+                for part in parts
+            ):
+                return ()
+            relative = '/'.join(parts)
+            key = relative.casefold()
+            if key in paths:
+                return ()
+            paths.add(key)
+            units.setdefault(key if is_zip else block, []).append((name, relative, unpacked))
+        for path in paths:
+            while '/' in path:
+                path = path.rsplit('/', 1)[0]
+                if path in paths:
+                    return ()
+        max_batches = min(4, budget // 4) if budget >= 8 else (4 if is_zip else 2)
+        batch_count = min(len(units), self.resource.max_workers, max_batches)
+        if batch_count < 2:
+            return ()
+        batches = [[] for _ in range(batch_count)]
+        weights = [0] * batch_count
+        weighted_units = [(sum(item[2] for item in unit), unit) for unit in units.values()]
+        for weight, unit in sorted(weighted_units, key=lambda pair: pair[0], reverse=True):
+            slot = min(range(batch_count), key=lambda index: (weights[index], len(batches[index])))
+            batches[slot].extend(unit)
+            weights[slot] += weight
+        return batches
+
+    @staticmethod
+    def _staged_sizes(root, identities=None):
+        """Validate a selective extraction before publishing any of its files."""
+        file_safety.require_plain(root)
+        actual = {}
+
+        def fail(error):
+            raise error
+
+        for folder, dirs, files in os.walk(root, onerror=fail):
+            pause_checkpoint()
+            for name in dirs + files:
+                item = Path(folder, name)
+                attrs = item.lstat()
+                if (stat.S_ISLNK(attrs.st_mode) or
+                        getattr(attrs, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    raise OSError('暂存产物包含链接')
+                if stat.S_ISREG(attrs.st_mode):
+                    key = item.relative_to(root).as_posix()
+                    actual[key] = attrs.st_size
+                    if identities is not None:
+                        identities[key] = (attrs.st_dev, attrs.st_ino, attrs.st_size, attrs.st_mtime_ns)
+        return actual
+
+    def _extract_archive_batches(self, zip, output_path, batches):
+        password = zip.namelist_password()
+        recognition = zip.current_recognition()
+        output = Path(output_path).absolute()
+        budget = self._encrypted_7z_thread_budget(zip, recognition)
+        threads = {'batch_threads': budget // len(batches)} if budget >= 8 else {}
+        if threads:
+            self.logger.info('分批解压 [%s]，%d 批，每批 %d 个原生线程',
+                             zip.path, len(batches), threads['batch_threads'])
+        else:
+            self.logger.info('分批解压 [%s]，%d 批', zip.path, len(batches))
+        self._emit_unzip_progress(0, len(batches))
+
+        try:
+            with TemporaryDirectory(prefix='.pk_batches_', dir=output.parent) as temporary:
+                staging = Path(temporary)
+
+                def extract_batch(index, batch):
+                    target = staging / str(index)
+                    names = tuple(name for name, _, _ in batch)
+                    code, message = self.driver.unzip(
+                        zip.path, str(target), password, None, zip.jap, False,
+                        zip.format_type, recognition, members=names, **threads,
+                    )
+                    if code:
+                        raise UnzipError(message)
+                    expected = {relative: length for _, relative, length in batch}
+                    actual = self._staged_sizes(target)
+                    if actual != expected:
+                        raise UnzipError('分批产物与档案目录不一致')
+
+                run_archive_batches(
+                    batches, extract_batch,
+                    lambda completed: self._emit_unzip_progress(
+                        min(completed, len(batches) - 1), len(batches),
+                    ),
+                )
+                pause_checkpoint()
+                if not zip.is_namelist_current():
+                    raise UnzipError('解压期间源压缩包或分卷已变更')
+                combined = staging / 'complete'
+                combined.mkdir()
+                for index, batch in enumerate(batches):
+                    for _, relative, _ in batch:
+                        pause_checkpoint()
+                        destination = combined / relative
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        (staging / str(index) / relative).rename(destination)
+                if os.path.lexists(output):
+                    raise UnzipError('解压目标已存在')
+                combined.rename(output)
+        except (OSError, EOFError, UnzipError) as err:
+            self.logger.warning('分批解压失败 [%s]：%s', zip.path, err)
+            return False
+
+        zip.pw_list = [password]
+        if zip.container_requires_password():
+            zip.mark_extract_password_verified(password)
+        self._emit_unzip_progress(len(batches), len(batches))
+        self.logger.info('[%s]解压完成', zip.path)
+        return True
 
     def _run_single_unzip(self, zip: Zip, output_path, password: str):
-        saved_mmt = self.driver.mmt
-        is_volume = zip.volumes and len(zip.volumes) > 1
-        if is_volume:
-            self.driver.mmt = 0
+        output = Path(output_path).absolute()
+        recognition = zip.current_recognition()
+
+        selected = zip.selected_members
+        info = zip.compression_ratio_info
+        if (selected and not info.get('require_full_manifest') and info.get('selective')
+                and not zip.covered and not zip.jap
+                and zip.is_namelist_current() and recognition and not recognition.payload
+                and not recognition.is_volume and recognition.actual_format in ('zip', '7z', 'rar')
+                and (not zip.container_requires_password() or info.get('encrypted_member') in selected)):
+            expected = {name.replace('\\', '/'): size for name, size, _ in info.get('batch_entries', ())
+                        if name in selected and size is not None}
+        else:
+            expected = {}
+
+        def extract(destination, **backend):
+            if info.get('encrypted'):
+                self._stage('解压并校验中')
+            try:
+                return self.driver.unzip(
+                    zip.path, str(destination), password, None, zip.jap, zip.covered,
+                    zip.format_type, recognition, **backend,
+                )
+            except (UnzipError, NoFile2ProcessError) as err:
+                return 1, str(err)
+
+        if os.path.lexists(output):
+            if zip.compression_ratio_info.get('verify_during_extract'):
+                self._stage('正在整包校验')
+                ok, message = self.driver.test_archive(
+                    zip.path, password, zip.jap, zip.covered, zip.format_type, recognition,
+                )
+                if not ok:
+                    return 1, message
+            return extract(output)
         try:
-            return self.driver.unzip(
-                zip.path, output_path, password, None, zip.jap, zip.covered,
-                zip.format_type, zip.current_recognition(),
-            )
-        except UnzipError as err:
+            with TemporaryDirectory(prefix='.pk_attempt_', dir=output.parent) as temporary:
+                attempt = Path(temporary) / 'output'
+                attempt.mkdir()
+                if expected and len(expected) == len(selected):
+                    names = tuple(name for name in zip.file_list if name in selected)
+                    code, message = extract(attempt, members=names)
+                    if code and is_password_error_message(message):
+                        return code, message
+                    if not code:
+                        actual = self._staged_sizes(attempt)
+                        if actual == expected and zip.is_namelist_current() and not os.path.lexists(output):
+                            attempt.rename(output)
+                            return 0, message
+                    self.logger.info('无法精确解压保留项，将在暂存目录过滤 [%s]', zip.path)
+                    attempt = Path(temporary) / 'compatible-filter'
+                    attempt.mkdir()
+                member = None
+                if (
+                    self.resource is not None and self.resource.native_aes_single_entry
+                    and recognition and recognition.backend is ExtractBackend.WZ_AES
+                    and not recognition.is_volume and not zip.covered and not zip.jap
+                    and len(zip.volumes or ()) <= 1 and password and len(zip.file_list) == 1
+                    and zip.is_namelist_current() and zip.namelist_password() == password
+                ):
+                    member = zip_wz_aes.native_single_member(zip.path)
+                if member is not None:
+                    self.logger.info('原生 7-Zip 解密单条目 AES ZIP [%s]', zip.path)
+                    code, message = extract(attempt, native_aes=True)
+                    pause_checkpoint()
+                    if not recognition.matches_current_file(zip.path):
+                        return 1, '解压期间源压缩包已变更'
+                    if not code:
+                        name, size = member
+                        entries = list(attempt.iterdir())
+                        if len(entries) == 1 and entries[0].name == name:
+                            attributes = entries[0].lstat()
+                            if (stat.S_ISREG(attributes.st_mode) and attributes.st_size == size
+                                    and not getattr(attributes, 'st_file_attributes', 0)
+                                    & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                                if os.path.lexists(output):
+                                    return 1, '解压目标已存在'
+                                attempt.rename(output)
+                                return code, message
+                    elif not any(marker in message.casefold() for marker in (
+                        'unsupported method', 'unsupported feature', 'no files to process',
+                    )):
+                        return code, message
+                    self.logger.info('原生 AES ZIP 路径不兼容，改用兼容后端 [%s]', zip.path)
+                    attempt = Path(temporary) / 'compatible'
+                    attempt.mkdir()
+                code, message = extract(attempt)
+                pause_checkpoint()
+                if code:
+                    verified = zip.is_namelist_current() and zip.namelist_password() == password
+                    if not (
+                        self._can_accept_partial_inner_extract(zip, message, verified=verified)
+                        and self._output_has_usable_partial_extract(str(attempt))
+                    ):
+                        return code, message
+                elif recognition and not recognition.matches_current_file(zip.path):
+                    return 1, '解压期间源压缩包已变更'
+                elif info.get('require_full_manifest'):
+                    self._stage('正在核对解压文件')
+                    manifest = {name.replace('\\', '/'): size
+                                for name, size, _ in info['batch_entries'] if size is not None}
+                    if (not recognition or not zip.is_namelist_current()
+                            or len(manifest) != len(zip.file_list)
+                            or self._staged_sizes(attempt) != manifest):
+                        return 1, '解压产物与原始目录不符，已保留源包'
+                elif (
+                    self._needs_fragment_check(zip)
+                    and self._extract_is_wrong_password_garbage(str(attempt))
+                ):
+                    return 1, 'Wrong password: 解压产物只包含碎片'
+                if os.path.lexists(output):
+                    return 1, '解压目标已存在'
+                attempt.rename(output)
+                return code, message
+        except OSError as err:
             return 1, str(err)
-        finally:
-            self.driver.mmt = saved_mmt
 
     @staticmethod
     def _unzip_password_candidates(zip: Zip) -> list[str]:
+        recognition = zip.current_recognition()
+        if recognition and recognition.skips_password_probes:
+            return ['']
         candidates = Unzipper._ordered_password_candidates(zip)
         if '' not in candidates:
             candidates.insert(0, '')
@@ -904,7 +1351,7 @@ class Unzipper():
                         pw for pw in password_candidates if pw != verified_pw
                     ]
 
-            if password_candidates:
+            if password_candidates and not zip.compression_ratio_info.get('verify_during_extract'):
                 self.logger.info(
                     " 密码候选已匹配，开始完整解压校验 [' {} ']".format(zip.path),
                 )
@@ -918,7 +1365,7 @@ class Unzipper():
                 for password in password_candidates:
                     returncode, msg = self._run_single_unzip(zip, output_path, password)
                     if returncode == 0:
-                        if self._extract_is_wrong_password_garbage(output_path):
+                        if self._needs_fragment_check(zip) and self._extract_is_wrong_password_garbage(output_path):
                             self.logger.info(
                                 " 文件[' {} ']解压产出为碎片垃圾，密码未通过".format(zip.path),
                             )
@@ -933,13 +1380,9 @@ class Unzipper():
                         if self._can_accept_partial_inner_extract(zip, msg or '', verified=verified) and (
                             self._output_has_usable_partial_extract(output_path)
                         ):
-                            zip.pw_list = [password]
-                            zip.mark_namelist_scanned(password)
-                            zip.mark_extract_password_verified(password)
-                            self._emit_unzip_progress(1, 1)
-                            self.logger.info(
-                                '[{}] 外层解压完成（内层加密项待单独处理）'.format(zip.path),
-                            )
+                            # Salvage is never proof of a clean extraction.
+                            zip.partial_error = msg or '解压未完成'
+                            self.logger.warning('压缩包部分解出，保留源包：%s', zip.path)
                             return True
                         self.logger.debug(
                             '候选密码解压校验失败，继续尝试：{} [{}]'.format(
@@ -959,29 +1402,40 @@ class Unzipper():
                         password_candidates = self._ordered_password_candidates(zip)
                         retry_outer = True
                         break
+                    self.logger.error('档案解压失败：%s [%s]', msg, zip.path)
+                    return False
                 else:
-                    self.logger.info(f" 文件[' {zip.path} ']密码匹配失败")
+                    self.logger.error(f" 文件[' {zip.path} ']密码匹配失败")
                     return False
                 if retry_outer:
                     continue
                 break
-            self.logger.info(f" 文件[' {zip.path} ']密码匹配失败")
+            self.logger.error(f" 文件[' {zip.path} ']密码匹配失败")
             return False
 
         if known_password and not self._resolve_password_with_namelist(zip):
             known_password = False
 
-        if known_password:
+        confirmed_plain_rar = (
+            known_password and len(zip.volumes or ()) > 1 and zip.is_format('rar')
+            and not zip.container_requires_password()
+        )
+        if confirmed_plain_rar:
+            password_candidates = ['']
+        elif known_password:
             password_candidates = [zip.namelist_password()]
         else:
             password_candidates = self._unzip_password_candidates(zip)
+
+        if known_password and zip.is_format('7z') and password_candidates == ['']:
+            self.logger.info('7z 未加密，开始解压 [%s]', zip.path)
 
         for _expand_retry in range(3):
             expanded = False
             for password in password_candidates:
                 returncode, msg = self._run_single_unzip(zip, output_path, password)
                 if returncode == 0:
-                    if zip.covered and self._extract_is_wrong_password_garbage(output_path):
+                    if self._needs_fragment_check(zip) and self._extract_is_wrong_password_garbage(output_path):
                         self.logger.warning(
                             '隐写载体解压结果仅包含编号/zst 碎片，已拒绝假成功：{}'.format(
                                 os.path.normpath(zip.path),
@@ -993,7 +1447,7 @@ class Unzipper():
                     self._emit_unzip_progress(1, 1)
                     self.logger.info(f'[{zip.path}]解压完成')
                     return True
-                if is_password_error_message(msg or ''):
+                if not confirmed_plain_rar and is_password_error_message(msg or ''):
                     self.logger.debug(
                         '密码错误，已跳过：{} [{}]'.format(
                             os.path.normpath(zip.path), password,
@@ -1019,10 +1473,15 @@ class Unzipper():
                     )
                     expanded = True
                     break
+                if confirmed_plain_rar:
+                    self.logger.warning(f'档案解压失败：{msg} [{zip.path}]')
+                else:
+                    self.logger.error('档案解压失败：%s [%s]', msg, zip.path)
+                return False
             if expanded:
                 continue
             break
-        self.logger.info(f" 文件[' {zip.path} ']密码匹配失败")
+        self.logger.error(f" 文件[' {zip.path} ']密码匹配失败")
         return False
 
     @staticmethod
@@ -1051,7 +1510,7 @@ class Unzipper():
 
     @staticmethod
     def _note_unresolved_probe(path, zip_entity, unresolved_list, collect_unresolved,
-                               unresolved_limit, already_add, logger):
+                               unresolved_limit, already_add, logger, *, missing_volume=None):
         """记录一次「疑似压缩包但打不开」的探测；内层扫描仅计数，顶层扫描才入失败队列。"""
         if unresolved_list is None:
             return
@@ -1064,7 +1523,9 @@ class Unzipper():
             )
             return
         if collect_unresolved:
-            if (
+            if missing_volume is not None:
+                logger.warning('RAR 分卷缺少第 %s 卷，补齐后重试：[%s]', missing_volume, zip_entity.path)
+            elif (
                 isinstance(zip_entity, Zip)
                 and zip_entity.requires_manual_password()
                 and not (zip_entity.note or '').strip()
@@ -1111,13 +1572,22 @@ class Unzipper():
     def find_zip(self, path, passwords, delete_after_unzip, already_add: list, zip_list: list,
                  depth: int = 0, max_depth: int = 8, unresolved_list: list | None = None,
                  collect_unresolved: bool = False,
-                 unresolved_limit: int | None = None):
+                 unresolved_limit: int | None = None, *, note: str | None = None,
+                 latest_passwords: tuple[str, ...] = ()):
+        pause_checkpoint()
         self.logger.debug('检查:' + path)
+        on_volume_group = getattr(self, 'on_volume_group', None)
         from volume.rename import current_path_for_drag
         redirected = current_path_for_drag(path)
         if redirected:
             path = redirected
         already_norm = {os.path.normcase(p) for p in already_add}
+        context = RecognitionContext.NESTED if depth > 0 else RecognitionContext.TOP_LEVEL
+        if depth == 0:
+            self._stage('识别文件与分卷')
+        recognition = self.recognize_path(path, context) if os.path.isfile(path) else None
+        if recognition and recognition.file_type and recognition.file_type.kind == 'package':
+            return False
         volumes_probe = (
             file_ops.resolve_volume_archives(path) if os.path.isfile(path) else None
         )
@@ -1139,7 +1609,7 @@ class Unzipper():
                 self.logger.debug(' 尝试相似路径 [{}]'.format(similar))
                 return self.find_zip(similar, passwords, delete_after_unzip, already_add, zip_list,
                                      depth, max_depth, unresolved_list, collect_unresolved,
-                                     unresolved_limit)
+                                     unresolved_limit, note=note, latest_passwords=latest_passwords)
 
         if path in already_add:
             if depth == 0 or archive_registry.is_unzipped(path, volumes_probe):
@@ -1161,7 +1631,7 @@ class Unzipper():
             )
 
         if os.path.isdir(path):
-            if depth > max_depth:
+            if depth > max_depth or inspect_path(path).kind == 'package':
                 return False
             find = False
             try:
@@ -1180,14 +1650,16 @@ class Unzipper():
                     )
                     break
                 entry = os.path.join(path, name)
+                if file_safety.is_link(entry):
+                    continue
                 if os.path.isdir(entry):
                     find = self.find_zip(entry, passwords, delete_after_unzip, already_add, zip_list,
                                          depth + 1, max_depth, unresolved_list, collect_unresolved,
-                                         unresolved_limit) or find
+                                         unresolved_limit, note=note, latest_passwords=latest_passwords) or find
                 else:
                     find = self.find_zip(entry, passwords, delete_after_unzip, already_add, zip_list,
                                          depth, max_depth, unresolved_list, collect_unresolved,
-                                         unresolved_limit) or find
+                                         unresolved_limit, note=note, latest_passwords=latest_passwords) or find
             return find
 
         if self._reached_unresolved_limit(unresolved_list, unresolved_limit):
@@ -1202,10 +1674,11 @@ class Unzipper():
             from volume.resolver import VolumeResolver
             volumes = VolumeResolver.peek_volumes(path)
         if volumes:
-            from volume.resolver import is_complete_volume_group
+            from volume.resolver import is_complete_volume_group, missing_rar_part
             from volume.rename import restore_renames_in_directory
             vol_dir = os.path.dirname(os.path.abspath(path))
-            if not is_complete_volume_group(volumes):
+            missing = missing_rar_part(volumes)
+            if missing is None and not is_complete_volume_group(volumes):
                 restore_renames_in_directory(vol_dir)
                 self.logger.debug(
                     '分卷组缺少首卷，暂不加入队列："{}" -> [{}]'.format(
@@ -1216,24 +1689,33 @@ class Unzipper():
                 return False
             if all(os.path.normcase(v) in already_norm for v in volumes):
                 return False
-            context = (
-                RecognitionContext.NESTED
-                if depth > 0
-                else RecognitionContext.TOP_LEVEL
-            )
             recognition = recognize_archive(
                 volumes[0],
                 context=context,
                 volumes=volumes,
             )
+            if on_volume_group and missing is None:
+                on_volume_group(volumes, recognition.actual_format)
             zip_entity = Zip(
                 volumes[0],
                 passwords,
                 delete_after_unzip,
                 recognition=recognition,
             )
+            if note:
+                zip_entity.set_note(note)
+            zip_entity.prioritize_passwords(latest_passwords)
             zip_entity.path = volumes[0]
             zip_entity.volumes = volumes
+            if missing is not None:
+                if collect_unresolved:
+                    self._note_unresolved_probe(
+                        path, zip_entity, unresolved_list, collect_unresolved,
+                        unresolved_limit, already_add, self.logger, missing_volume=missing,
+                    )
+                else:
+                    self.logger.warning('RAR 分卷缺少第 %s 卷，补齐后重试：[%s]', missing, zip_entity.path)
+                return False
             log = ' 发现分卷压缩文件： [{}]'.format('],['.join(volumes))
             probe_limit = NESTED_PASSWORD_PROBE_LIMIT if depth > 0 else None
             if self.load_namelist(zip_entity, password_probe_limit=probe_limit):
@@ -1262,18 +1744,16 @@ class Unzipper():
             )
             return False
 
-        context = (
-            RecognitionContext.NESTED
-            if depth > 0
-            else RecognitionContext.TOP_LEVEL
-        )
-        recognition = recognize_archive(path, context=context)
+        if recognition is None or not recognition.matches_current_file(path):
+            recognition = self.recognize_path(path, context)
         if not recognition.is_candidate:
+            if depth and recognition.file_type and recognition.file_type.kind in ('suspected', 'damaged'):
+                self.logger.warning('内层疑似压缩包待检查，目录未能验证：%s', path)
             self.logger.debug('跳过非压缩文件："{}"'.format(os.path.normpath(path)))
             return False
 
         covered = recognition.covered
-        if file_ops.is_standard_archive_file(path):
+        if not recognition.payload and file_ops.is_standard_archive_file(path):
             covered = False
         zip_entity = Zip(
             path,
@@ -1283,6 +1763,9 @@ class Unzipper():
             format_type=recognition.format_type,
             recognition=recognition,
         )
+        if note:
+            zip_entity.set_note(note)
+        zip_entity.prioritize_passwords(latest_passwords)
         # 路径是压缩文件，分卷只把头卷加入队列
         log = None
         if file_ops.is_volume_zip(path, readonly=True):
@@ -1298,6 +1781,8 @@ class Unzipper():
                     '分卷组缺少首卷，暂不加入队列："{}"'.format(os.path.normpath(path)),
                 )
                 return False
+            if on_volume_group:
+                on_volume_group(volumes, recognition.actual_format)
             zip_entity.path = volumes[0]
             zip_entity.volumes = volumes
             zip_entity.apply_open_result(
@@ -1379,4 +1864,3 @@ class Unzipper():
                 '内层文件无法作为压缩包打开，已跳过：{}'.format(os.path.normpath(path)),
             )
         return False
-

@@ -30,6 +30,13 @@ class TestWorkflowSteps(unittest.TestCase):
         )
         self.assertEqual(pipeline, ['unzip'])
 
+    def test_recognition_precedes_unzip_and_can_run_alone(self):
+        self.assertEqual(
+            build_run_pipeline('recognize', auto_next=True, workflow_steps=DEFAULT_WORKFLOW_STEPS),
+            ['recognize', 'unzip', 'archive', 'filter', 'rename'],
+        )
+        self.assertEqual(build_run_pipeline('recognize', auto_next=False), ['recognize'])
+
     def test_default_core_pipeline_from_unzip(self):
         pipeline = build_run_pipeline(
             'unzip',

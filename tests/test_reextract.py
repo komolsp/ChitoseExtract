@@ -127,14 +127,10 @@ class ReextractTests(unittest.TestCase):
             archive_registry.mark_unzipped(archive_path)
             timeline = Timeline(Archive(archive_path), 'find_zip', outer)
 
-            original_unzip = task_runner.unzip
-            task_runner.pre_filter = mock.MagicMock()
-            try:
-                task_runner.unzip = mock.MagicMock(return_value=work_root)
+            with (mock.patch.object(task_runner, 'pre_filter'),
+                  mock.patch.object(task_runner, 'unzip', return_value=work_root) as extract):
                 task_runner._process_unzip_timeline(timeline)
-                task_runner.unzip.assert_called_once()
-            finally:
-                task_runner.unzip = original_unzip
+                extract.assert_called_once()
 
 
 if __name__ == '__main__':

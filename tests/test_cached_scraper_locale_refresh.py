@@ -5,7 +5,6 @@ from scraper.cached_scraper import CachedScraper
 from scraper.locale import Locale
 from scraper.rjcode_locales import (
     METADATA_SCHEMA_VERSION,
-    collect_rjcodes_by_locale,
     metadata_needs_locale_refresh,
 )
 

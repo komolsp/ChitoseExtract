@@ -10,6 +10,7 @@ CV_LIST_SEPARATOR = ';'
 class WorkMetadata(TypedDict):
     metadata_schema_version: NotRequired[int]
     scraper_locale: NotRequired[str]
+    metadata_source_locale: NotRequired[str]
     rjcode: str
     work_name: str
     maker_id: str

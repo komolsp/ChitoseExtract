@@ -39,15 +39,23 @@ class QueueScannerTests(unittest.TestCase):
                 Timeline(source_archive, 'create_timeline', source_archive),
             )
 
-            def find_zip(_source, passwords, delete_after, already, items, **_kwargs):
+            def find_zip(_source, passwords, delete_after, already, items, **kwargs):
                 self.assertEqual(passwords, ['pw'])
                 self.assertFalse(delete_after)
                 self.assertEqual(already, [])
-                items.append(Zip(archive_path, passwords, delete_after))
+                self.assertEqual(kwargs['note'], 'secret')
+                self.assertEqual(kwargs['latest_passwords'], ('new-key',))
+                archive = Zip(archive_path, passwords, delete_after)
+                archive.set_note(kwargs['note'])
+                archive.prioritize_passwords(kwargs['latest_passwords'])
+                archive.file_list = ['track.wav']
+                archive.mark_namelist_scanned('secret')
+                items.append(archive)
 
             dependencies = self._dependencies(find_zip)
             added = self.scanner.scan(
                 passwords=['pw'],
+                latest_passwords=('new-key',),
                 delete_after_unzip=False,
                 dependencies=dependencies,
             )
@@ -57,7 +65,10 @@ class QueueScannerTests(unittest.TestCase):
         timeline = self.state.timelines[0]
         self.assertIs(timeline.records[0].input_file, source_archive)
         self.assertEqual(timeline.get_current_record().ops, 'find_zip')
-        self.assertEqual(timeline.get_current_record().output_file.note, 'secret')
+        discovered = timeline.get_current_record().output_file
+        self.assertEqual(discovered.note, 'secret')
+        self.assertTrue(discovered.is_namelist_current())
+        self.assertEqual(discovered.pw_list[:3], ['secret', 'new-key', 'pw'])
         dependencies.prepare_rescan.assert_called_once_with(source)
         dependencies.forget_archive.assert_called_once()
         dependencies.on_queue_changed.assert_called_once_with(self.state.timelines)

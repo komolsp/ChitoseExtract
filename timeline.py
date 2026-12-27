@@ -1,4 +1,5 @@
 import os
+import file_safety
 from datetime import datetime
 
 import file_ops
@@ -9,17 +10,27 @@ class Archive:
         self.path = file
         self.father, self.name = os.path.split(file)  # 所在文件夹,文件名
         self.filename, self.extension = os.path.splitext(self.name)  # 文件名，文件扩展名
-        self.file_list = []  # 内容列表
-        if os.path.isdir(file):
-            tmp_list = []
-            for root, dirs, files in os.walk(file):
-                for item in files:
-                    tmp_list.append(os.path.join(root, item))
-            self.file_list = tmp_list
+        # Most timeline records are labels, not requests for a recursive listing.
+        self._files = None if os.path.isdir(file) else []
+        if self._files is None:
+            file_safety.require_plain(file)
         self.RJ_code = None
         # 匹配文件名或备注中Rj号，插入密码表
         self.getRJ(self.name)
         self.note = None
+        if note:
+            self.set_note(note)
+
+    @property
+    def file_list(self):
+        if self._files is None:
+            self._files = [os.path.join(root, name)
+                           for root, _, files in file_safety.walk(self.path) for name in files]
+        return self._files
+
+    @file_list.setter
+    def file_list(self, files):
+        self._files = files
 
     def __str__(self):
         return self.path
@@ -30,13 +41,18 @@ class Archive:
             self.RJ_code = code
 
     def set_note(self, note):
-        self.note = note
-        self.getRJ(note)
+        if not self.note:
+            self._base_rj = self.RJ_code
+        self.RJ_code = self._base_rj
+        self.note = note or None
+        if self.note:
+            self.getRJ(self.note)
 
 
 def extend(new: Archive, old: Archive):
-    if old.RJ_code:
-        new.RJ_code = old.RJ_code
+    inherited = getattr(old, '_base_rj', old.RJ_code) if old.note else old.RJ_code
+    if inherited:
+        new.RJ_code = inherited
     if old.note:
         new.set_note(old.note)
 
@@ -50,11 +66,8 @@ class Record:
 
 
 class Timeline:
-    def __init__(self, input_file: Archive, ops, output_file=None, task_list: list = None):
+    def __init__(self, input_file: Archive, ops, output_file=None):
         self.records = [Record(input_file, ops, output_file)]
-
-        self.task_list = task_list  # 任务列表
-        self.task_process = 0  # 任务进度
 
     def __str__(self):
         str_list = ''
@@ -84,6 +97,3 @@ class Timeline:
 
     def add_record(self, new_record: Record):
         self.records.append(new_record)
-
-    def add_output_path(self, path):
-        self.records[-1].output_file = Archive(path)

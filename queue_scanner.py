@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from timeline import Record, Timeline
 from workflow_context import WorkflowState
+from workflow_pause import pause_checkpoint
 from zip import Zip
 
 
@@ -188,9 +189,14 @@ class QueueScanner:
 
     @staticmethod
     def _apply_queued_note(queued_archive, zip_obj) -> None:
+        zip_obj.queued_root = True
         if getattr(queued_archive, 'note', None):
-            zip_obj.set_note(queued_archive.note)
-        elif queued_archive.RJ_code and hasattr(zip_obj, 'pw_list'):
+            if getattr(zip_obj, 'note', None) != queued_archive.note:
+                zip_obj.set_note(queued_archive.note)
+        elif (queued_archive.RJ_code and hasattr(zip_obj, 'pw_list')
+              and queued_archive.RJ_code != getattr(zip_obj, 'RJ_code', None)):
+            # A code already taken from this filename was considered at scan time.
+            # Re-inserting it would discard a valid listing even on a clear ZIP.
             if queued_archive.RJ_code not in zip_obj.pw_list:
                 zip_obj.pw_list.insert(0, queued_archive.RJ_code)
                 zip_obj.invalidate_namelist_scan()
@@ -201,6 +207,7 @@ class QueueScanner:
         passwords: list[str],
         delete_after_unzip: bool,
         dependencies: QueueScanDependencies,
+        latest_passwords: tuple[str, ...] = (),
     ) -> int:
         """发现压缩包并以新时间线原子替换用户拖入项。"""
         timelines = self.state.timelines
@@ -237,6 +244,7 @@ class QueueScanner:
             claimed_volume_identities.update(zip_volume_identities(zip_obj))
 
         for timeline in queued:
+            pause_checkpoint()
             source = timeline.records[0].input_file.path
             queued_archive = timeline.records[0].input_file
             discovered: list = []
@@ -251,6 +259,8 @@ class QueueScanner:
                     discovered,
                     unresolved_list=unresolved,
                     collect_unresolved=True,
+                    note=queued_archive.note,
+                    latest_passwords=latest_passwords,
                 )
                 discovered[:] = dependencies.filter_discovered(
                     discovered,

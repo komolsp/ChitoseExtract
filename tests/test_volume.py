@@ -12,6 +12,24 @@ from volume.resolver import VolumeResolver, clear_index_cache
 
 class VolumeResolveTest(unittest.TestCase):
 
+    def test_rar_sfx_keeps_original_names(self):
+        import zlib
+        from pathlib import Path
+
+        def header(kind):
+            body = bytes([2, kind, 0])
+            return zlib.crc32(body).to_bytes(4, 'little') + body
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory, 'demo.part1.exe')
+            second = Path(directory, 'demo.part2.rar')
+            stub = b'MZ' + bytes(324190)
+            first.write_bytes(stub)
+            second.write_bytes(b'Rar!\x1a\x07\x01\x00')
+            self.assertFalse(VolumeResolver.peek_volumes(str(second)))
+            first.write_bytes(stub + second.read_bytes() + header(1) + header(5))
+            self.assertEqual(resolve_volume_archives(str(second)), [str(first), str(second)])
+
     def setUp(self):
         clear_index_cache()
 

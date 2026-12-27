@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-import copy
+import stat
 import os
+import file_safety
+from pathlib import Path
 import re
 import shutil
 import traceback
+from contextlib import ExitStack, contextmanager
 
 import config
 import password
@@ -13,9 +16,13 @@ import dlrenamer.ez_client
 import disk_io_monitor
 import file_ops
 import filter as filter_module
+from filter_rules import compile_user_filter_patterns
 import audio_convert
 import audio_tagger
+import subtitle_script
 import archive_registry
+from file_type_detection import inspect_path, volume_candidate
+from workflow_pause import pause_checkpoint
 from archive_recognition import RecognitionContext, recognize_archive
 
 from dlrenamer.runner import get_shared_scraper
@@ -29,7 +36,6 @@ from workflow_context import WorkflowContext
 from queue_scanner import (
     QueueScanDependencies,
     QueueScanner,
-    filter_volume_sibling_unresolved as queue_filter_volume_sibling_unresolved,
     volume_task_identity as queue_volume_task_identity,
     zip_volume_identities as queue_zip_volume_identities,
 )
@@ -108,10 +114,6 @@ def bind_runtime_services(
     return _sync_context_services()
 
 
-def get_workflow_context() -> WorkflowContext:
-    """返回与兼容模块变量同步后的上下文。"""
-    return _sync_context_services()
-
 # 内层/更深层扫描时，累计到此数量的「疑似压缩包但打不开」文件后，
 # 直接停止继续探测（视为解压成功），避免逐个起 7-Zip 子进程拖慢整体性能。
 NESTED_UNRESOLVED_LIMIT = 5
@@ -188,6 +190,8 @@ def _outer_sibling_work_root(zip_obj: Zip) -> str | None:
 def _is_nested_archive(zip_obj: Zip) -> bool:
     if not isinstance(zip_obj, Zip) or not zip_obj.path:
         return False
+    if zip_obj.queued_root is not None:
+        return not zip_obj.queued_root
     if _outer_sibling_work_root(zip_obj) is not None:
         return False
     if _is_under_output(zip_obj.path):
@@ -211,6 +215,9 @@ def _resolve_extracted_work_root(zip_obj: Zip) -> str | None:
     """返回该压缩包已成功解压到的作品目录（若存在）。"""
     if not isinstance(zip_obj, Zip):
         return None
+    if zip_obj.queued_root:
+        root = zip_obj.published_root
+        return root if root and os.path.isdir(root) else None
     if _is_nested_archive(zip_obj):
         nested_root = _under_work_root(zip_obj.path) or _resolve_work_root_containing(zip_obj.path)
         if nested_root and os.path.isdir(nested_root):
@@ -230,6 +237,8 @@ def _should_resume_nested_only(zip_obj: Zip) -> bool:
     """外层已解压、仅需继续处理内层时返回 True。"""
     if not isinstance(zip_obj, Zip) or _is_nested_archive(zip_obj):
         return False
+    if zip_obj.queued_root:
+        return bool(_resolve_extracted_work_root(zip_obj))
     for work_root in _candidate_top_work_roots(zip_obj):
         if os.path.isdir(work_root) and _has_extracted_content(work_root):
             return True
@@ -287,7 +296,7 @@ def _is_likely_retryable_unzip_failure(zip_obj: Zip) -> bool:
 
 def _scan_inner_archives_in_work_root(
     work_root: str,
-    passwords: list[str],
+    candidates: list[str],
     already_add: list[str],
 ) -> list:
     """扫描作品目录中的内层压缩包（带误判上限）。"""
@@ -295,7 +304,7 @@ def _scan_inner_archives_in_work_root(
     unresolved_list: list = []
     unzipper.find_zip(
         work_root,
-        passwords,
+        candidates,
         conf.del_after_reunzip,
         already_add,
         inner_list,
@@ -303,6 +312,7 @@ def _scan_inner_archives_in_work_root(
         collect_unresolved=False,
         unresolved_list=unresolved_list,
         unresolved_limit=NESTED_UNRESOLVED_LIMIT,
+        latest_passwords=password.latest_added_passwords(passwords),
     )
     return inner_list
 
@@ -313,7 +323,7 @@ def _snapshot_scan_tree(root: str | None) -> dict[str, tuple[int, int]]:
         return {}
     snapshot: dict[str, tuple[int, int]] = {}
     try:
-        for dirpath, _dirs, files in os.walk(root):
+        for dirpath, _dirs, files in file_safety.walk(root):
             for name in files:
                 path = os.path.join(dirpath, name)
                 try:
@@ -338,7 +348,7 @@ def _incremental_scan_roots(
     root = os.path.normpath(root)
     changed: list[str] = []
     try:
-        for dirpath, _dirs, files in os.walk(root):
+        for dirpath, _dirs, files in file_safety.walk(root):
             for name in files:
                 path = os.path.join(dirpath, name)
                 try:
@@ -415,6 +425,8 @@ def _list_pending_archives_in_work_root(
             full,
             context=RecognitionContext.NESTED,
         )
+        if recognition.confirmed_non_archive:
+            continue
         if not recognition.is_candidate:
             ext = os.path.splitext(name)[1].lower()
             if ext not in ('.zip', '.7z', '.rar', '.001', '.ha'):
@@ -444,7 +456,8 @@ def _advance_past_outer_layer(
         return False
     archive_registry.mark_unzipped(outer_zip.path, outer_zip.volumes)
     _register_work_root(work_root)
-    timeline.add_record(Record(Archive(work_root), 'unnest', Archive(work_root)))
+    root = Archive(work_root)
+    timeline.add_record(Record(root, 'unnest', root))
     if logger:
         logger.warning(
             '外层已解压，未找到待处理内层，已停止重复解压："{}"'.format(
@@ -459,7 +472,7 @@ def _recover_outer_with_pending_inner(
     outer_zip: Zip,
 ) -> bool:
     """外层 7z 因内层加密项报错但作品目录已生成时，转入内层解压。"""
-    if not isinstance(outer_zip, Zip) or _is_nested_archive(outer_zip):
+    if not isinstance(outer_zip, Zip) or outer_zip.partial_error or _is_nested_archive(outer_zip):
         return False
     work_root = _resolve_extracted_work_root(outer_zip)
     if work_root and _is_staging_unzip_path(work_root):
@@ -796,6 +809,9 @@ def _remap_work_root(old_root: str, new_root: str):
             for archive in (record.input_file, record.output_file):
                 if archive and getattr(archive, 'path', None):
                     archive.path = _remap_path_under_root(archive.path, old_norm, new_norm)
+                    if isinstance(archive, Zip) and archive.published_root:
+                        archive.published_root = _remap_path_under_root(
+                            archive.published_root, old_norm, new_norm)
 
 
 def _locate_relocated_work_root(target_path: str) -> str | None:
@@ -842,6 +858,8 @@ def _flatten_work_root(root: str) -> str:
     if not root or not file_ops.is_dir_path(root):
         return root
     try:
+        if not getattr(conf, 'flatten_wrappers', True):
+            return root
         new_root = file_ops.flatten_wrapper_dirs(root)
     except Exception as err:
         logger.error(f'拍平套娃文件夹失败: {root}: {err}')
@@ -860,6 +878,8 @@ def _under_work_root(path: str | None) -> str | None:
     if not path:
         return None
     path_norm = os.path.normpath(path)
+    if path_norm in _work_roots:
+        return path_norm
     best = None
     best_len = -1
     for root in _work_roots:
@@ -891,10 +911,7 @@ def Timeline_AOP(func):
             # 如果返回None，则不进行任何操作
             return
         ops = func.__name__
-        if ops == 'pre_filter':
-            output = output_path
-        else:
-            output = Archive(output_path)
+        output = Archive(output_path)
         extend(output, input)
         record = Record(input, ops, output)
         timeline.add_record(record)
@@ -920,6 +937,7 @@ _STEP_SUCCESS_OPS = {
     'filter': ('post_filter', 'post_filter_skip'),
     'rename': 'rename',
     'convert_audio': ('convert_audio', 'convert_audio_skip'),
+    'convert_lyrics': ('convert_lyrics', 'convert_lyrics_current', 'convert_lyrics_skip'),
     'tag_audio': ('tag_audio', 'tag_audio_skip'),
 }
 
@@ -928,7 +946,7 @@ def _timeline_pending_zip(timeline: Timeline) -> Zip | None:
     """返回当前应展示、备注或重试的压缩包对象。"""
     record = timeline.get_current_record()
     zip_obj = record.output_file
-    if isinstance(zip_obj, Zip) and record.ops in ('find_zip', 'unzip_failed', 'pre_filter'):
+    if isinstance(zip_obj, Zip) and record.ops in ('find_zip', 'unzip_failed'):
         return zip_obj
     for rec in reversed(timeline.records):
         if rec.ops in ('unzip_failed', 'find_zip') and isinstance(rec.output_file, Zip):
@@ -954,27 +972,6 @@ def _timeline_manual_7z_status_detail(timeline: Timeline) -> str:
         pending.path,
         pending.manual_7z_probe_info(),
     )
-
-
-def _timeline_input_label(timeline) -> str:
-    """任务列表「输入」列：外层文件名；套娃内层时附带当前内层压缩包。"""
-    if not timeline.records:
-        return ''
-    first = timeline.records[0].input_file
-    outer_name = ''
-    if first and getattr(first, 'name', None):
-        outer_name = first.name
-    pending = _timeline_pending_zip(timeline)
-    if pending and _is_nested_archive(pending) and outer_name and pending.name != outer_name:
-        return f'{outer_name} → {pending.name}'
-    if outer_name:
-        return outer_name
-    path = timeline.get_current_path()
-    if path:
-        work = _resolve_task_work_root(path)
-        if work:
-            return _preferred_work_root_basename(work)
-    return ''
 
 
 def _timeline_step_failed(timeline: Timeline) -> bool:
@@ -1009,7 +1006,7 @@ def _pending_unzip_under_work_root(work_root: str | None) -> bool:
         ops = timeline.get_current_record().ops
         if ops not in ('find_zip', 'unzip_failed'):
             continue
-        if ops == 'unzip_failed':
+        if ops == 'unzip_failed' and not getattr(timeline, 'partial_output', None):
             archive = timeline.get_current_record().output_file
             ext = getattr(archive, 'extension', None) if archive else None
             # 改后缀误判（.txt/.mp3 等）不应阻塞 RJ 识别与重命名
@@ -1112,6 +1109,11 @@ def _prepare_zip_for_unzip(zip_obj: Zip):
         return
     if zip_obj.requires_manual_password():
         return
+    latest = password.latest_added_passwords(passwords)
+    zip_obj.prioritize_passwords(latest)
+    if zip_obj.scan_preferred_passwords != zip_obj.preferred_passwords:
+        zip_obj.invalidate_namelist_scan()
+        zip_obj.invalidate_extract_password_verification()
     was_current = zip_obj.is_namelist_current()
     library = password.get_str_passwords(
         password.prioritize_latest_hits(passwords),
@@ -1119,17 +1121,13 @@ def _prepare_zip_for_unzip(zip_obj: Zip):
     prior = list(zip_obj.pw_list)
     verified = zip_obj.verified_password()
     namelist_candidate = zip_obj.namelist_password() if was_current else ''
-    ordered: list[str] = []
-    # 明确候选与当前任务继承的密码优先；密码库仅把最近一次命中的
-    # 少量候选提到快速通道，后面仍保留原完整顺序。
+    # 备注和最新新增的密码优先，其余候选保持现有回退顺序。
     explicit = [
-        verified, namelist_candidate, zip_obj.note, zip_obj.RJ_code, zip_obj.filename,
+        *zip_obj.preferred_passwords, verified, namelist_candidate, zip_obj.RJ_code, zip_obj.filename,
     ]
-    remaining = [pw for pw in prior if pw not in library]
-    for pw in explicit + remaining + library:
-        if pw and pw not in ordered:
-            ordered.append(pw)
-    zip_obj.pw_list = ordered
+    library_set = set(library)
+    remaining = [pw for pw in prior if pw not in library_set]
+    zip_obj.pw_list = list(dict.fromkeys(pw for pw in explicit + remaining + library if pw))
     if was_current:
         if logger and zip_obj.namelist_password():
             logger.info(
@@ -1138,8 +1136,7 @@ def _prepare_zip_for_unzip(zip_obj: Zip):
                 )
             )
     elif zip_obj.namelist_scanned:
-        # 指纹、文件列表或候选已失效时清除旧状态；仅密码库新增/重排
-        # 不再让未变化的压缩包重复扫描。
+        # 指纹、文件列表或候选已失效时清除旧状态。
         zip_obj.invalidate_namelist_scan()
 
 
@@ -1147,7 +1144,6 @@ def _refresh_zip_volumes(zip_obj: Zip, source_path: str | None = None):
     """解压/重试前重新聚组，并纠正分卷临时改名还原后的 stale 路径。"""
     from volume.rename import (
         current_path_for_drag,
-        find_volume_anchor_in_directory,
         resolve_volume_paths_on_disk,
     )
 
@@ -1161,7 +1157,7 @@ def _refresh_zip_volumes(zip_obj: Zip, source_path: str | None = None):
     anchor = None
     for candidate in (
         # 套娃时间线的首条输入仍是外层包，不能拿它刷新当前内层分卷。
-        None if _is_nested_archive(zip_obj) else source_path,
+        None if zip_obj.volumes or _is_nested_archive(zip_obj) else source_path,
         zip_obj.path,
         *((zip_obj.volumes or [])[:1]),
         *((zip_obj.volumes or [])[1:]),
@@ -1172,10 +1168,6 @@ def _refresh_zip_volumes(zip_obj: Zip, source_path: str | None = None):
         if os.path.isfile(resolved):
             anchor = resolved
             break
-    if not anchor and zip_obj.volumes:
-        anchor = find_volume_anchor_in_directory(
-            os.path.dirname(os.path.abspath(zip_obj.volumes[0])),
-        )
     if not anchor or not os.path.isfile(anchor):
         return
 
@@ -1291,7 +1283,7 @@ def prepare_archive_queue():
     for timeline in timelines:
         record = timeline.get_current_record()
         path = timeline.get_current_path()
-        if not path:
+        if not path or _single_input(timeline) or _selected_subdir(timeline):
             continue
         root = _resolve_task_work_root(path)
         if not root or not file_ops.is_dir_path(root):
@@ -1304,14 +1296,60 @@ def prepare_archive_queue():
             logger.info('已恢复登记现有作品目录："{}"'.format(os.path.normpath(root)))
 
 
+def recognize_loop():
+    """Identify all queued sources before extraction, without trying passwords."""
+    report = getattr(progress_ui, 'report_file_recognition', None)
+    seen = set()
+    for timeline in timelines:
+        pause_checkpoint()
+        path = timeline.records[0].input_file.path
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        findings = unzipper.inspect_input_tree(path)
+        if report is not None:
+            report(timeline, path, findings)
+        else:
+            for _ in findings:
+                pass
+
+
+def _skip_recognized_non_archives():
+    from volume.rename import current_path_for_drag
+
+    changed = False
+    for timeline in timelines:
+        pause_checkpoint()
+        if timeline.get_current_record().ops not in ('create_timeline', 'scan_failed'):
+            continue
+        original = timeline.records[0].input_file.path
+        if not original:
+            continue
+        path = current_path_for_drag(original) or original
+        detected = inspect_path(path) if os.path.isdir(path) else None
+        if os.path.isfile(path):
+            result = unzipper.recognize_path(path)
+            detected = result.file_type
+            if result.is_volume or (detected and detected.kind != 'package' and volume_candidate(path)):
+                detected = inspect_path(path, volumes=True)
+        if detected and detected.kind in ('file', 'package'):
+            _append_step_record(timeline, 'unzip_skip')
+            changed = True
+    return changed
+
+
 def scan_work_queue():
     """启动解压前：将工作区拖入项扫描为可解压任务。"""
+    skipped = _skip_recognized_non_archives()
     str_passwords = password.get_str_passwords(password.sort_passwords(passwords))
     on_queue_changed = None
     if progress_ui != 'not initialized':
         on_queue_changed = progress_ui.add2lis
+    if skipped and on_queue_changed:
+        on_queue_changed(timelines)
     return _queue_scanner.scan(
         passwords=str_passwords,
+        latest_passwords=password.latest_added_passwords(passwords),
         delete_after_unzip=conf.del_after_unzip,
         dependencies=QueueScanDependencies(
             find_zip=unzipper.find_zip,
@@ -1322,6 +1360,23 @@ def scan_work_queue():
             on_queue_changed=on_queue_changed,
         ),
     )
+
+
+@contextmanager
+def _prepare_nested_unzip_round(pending):
+    siblings = {}
+    for timeline in pending:
+        archive = _timeline_pending_zip(timeline)
+        if not isinstance(archive, Zip) or not _is_nested_archive(archive):
+            continue
+        root = _resolve_work_root_containing(archive.path)
+        if root and not archive_registry.is_unzipped(archive.path, archive.volumes):
+            siblings.setdefault((root, archive.father), []).append(archive)
+    with ExitStack() as stack:
+        for (root, _father), archives in siblings.items():
+            if len(archives) > 1:
+                stack.enter_context(unzipper.stage_nested_siblings(root, archives))
+        yield
 
 
 def unzip_loop():
@@ -1343,13 +1398,18 @@ def unzip_loop():
                 task_priority=_unzip_task_priority,
                 logger=logger,
                 on_round_complete=on_round_complete,
+                prepare_round=_prepare_nested_unzip_round,
             ),
         )
-        password.write_password(password.sort_passwords(passwords))
+        try:
+            password.write_password(password.sort_passwords(passwords))
+        except password.PasswordEncodingError as err:
+            logger.warning(str(err))
         # 全部套娃解压完成后再统一拍平，避免内层 zip 尚未解压时过早处理
         # 解压失败的任务仍停留在原压缩包路径（不在音声库内），跳过以避免无意义的告警
         seen_roots = set()
         for timeline in timelines:
+            pause_checkpoint()
             if _timeline_step_failed(timeline):
                 continue
             root = _work_root_path(timeline.get_current_path())
@@ -1362,11 +1422,6 @@ def unzip_loop():
 
 def _zip_volume_identities(zip_obj: Zip, source_path: str | None = None) -> set[tuple]:
     return queue_zip_volume_identities(zip_obj, source_path)
-
-
-def _filter_volume_sibling_unresolved(zip_list: list, unresolved_list: list) -> list:
-    """首卷已在 zip_list 时，剔除同组分卷的失败占位项。"""
-    return queue_filter_volume_sibling_unresolved(zip_list, unresolved_list)
 
 
 def _dismiss_volume_sibling_failures(zip_obj: Zip, source_path: str | None = None) -> int:
@@ -1546,6 +1601,8 @@ def _resume_inner_from_registry(
             inner_path,
             context=RecognitionContext.NESTED,
         )
+        if recognition.confirmed_non_archive:
+            continue
         inner = Zip(
             inner_path,
             nested_passwords,
@@ -1635,11 +1692,13 @@ def _enqueue_nested_archives(
         path for path in incremental_roots
         if path and os.path.exists(path)
     ]
+    latest_passwords = password.latest_added_passwords(passwords)
     for scan_root in scan_roots:
         unzipper.find_zip(
             scan_root, nested_passwords, conf.del_after_reunzip, already_add,
             zip_list, depth=1, unresolved_list=nested_unresolved,
             collect_unresolved=False, unresolved_limit=NESTED_UNRESOLVED_LIMIT,
+            latest_passwords=latest_passwords,
         )
     zip_list[:] = [
         item for item in zip_list
@@ -1699,11 +1758,15 @@ def _enqueue_nested_archives(
             '发现 {} 个待处理内层压缩包，开始入队'.format(len(zip_list)),
         )
 
+    for inner in zip_list:
+        inner.queued_root = False
     zip_list[0].extend(new_archive)
     timeline.add_record(Record(new_archive, 'find_zip', zip_list[0]))
     for nested in zip_list[1:]:
         nested.extend(new_archive)
-        timelines.append(Timeline(new_archive, 'find_zip', nested))
+        sibling = Timeline(new_archive, 'find_zip', nested)
+        sibling.parent_timeline = timeline
+        timelines.append(sibling)
 
 
 def _timeline_has_unzipped_ancestor(timeline: Timeline, zip_obj: Zip) -> bool:
@@ -1817,7 +1880,7 @@ def _promote_partial_staging_to_work_root(zip_obj: Zip, staging: str) -> str | N
         work_root = f'{base}_{suffix}'
         suffix += 1
     try:
-        shutil.move(staging, work_root)
+        _promote_staging(staging, work_root)
     except OSError as err:
         if logger:
             logger.warning(
@@ -1833,8 +1896,15 @@ def _promote_partial_staging_to_work_root(zip_obj: Zip, staging: str) -> str | N
     return work_root
 
 
+def _same_staging(path, before):
+    try:
+        return os.path.samestat(before, os.lstat(path))
+    except OSError:
+        return False
+
+
 def _staging_unzip_path(zip_obj) -> str:
-    staging = os.path.join(zip_obj.father, f'.pk_{zip_obj.name}')
+    staging = os.path.join(zip_obj.father, '.pk_' + os.urandom(12).hex())
     suffix = 1
     while os.path.exists(staging):
         staging = os.path.join(zip_obj.father, f'.pk_{zip_obj.name}_{suffix}')
@@ -1880,55 +1950,90 @@ def _resolve_unzip_output_path(zip_obj) -> tuple[str, str | bool]:
     return _staging_unzip_path(zip_obj), True
 
 
+def _unused_member_path(src, parent, name):
+    dest = os.path.join(parent, name)
+    stem, suffix = (name, '') if os.path.isdir(src) else os.path.splitext(name)
+    index = 0
+    while os.path.lexists(dest):
+        index += 1
+        dest = os.path.join(parent, f'{stem} ({index}){suffix}')
+    return dest
+
+
 def _merge_directory_contents(src_dir: str, dest_dir: str):
     if not os.path.isdir(src_dir):
         return
     mk_if_not_exit(dest_dir)
-    for item in os.listdir(src_dir):
-        src = os.path.join(src_dir, item)
-        dest = os.path.join(dest_dir, item)
-        while os.path.exists(dest):
-            dest += '(1)'
-        shutil.move(src, dest)
-    shutil.rmtree(src_dir, ignore_errors=True)
+    moved = []
+    try:
+        items = os.listdir(src_dir)
+        groups = file_ops.paired_track_moves(src_dir, items, dest_dir)
+        for item in items:
+            src = os.path.join(src_dir, item)
+            if item in groups:
+                moves = groups[item]
+                if moves[0][0] == src:
+                    file_ops.move_track_group(moves)
+                    moved.extend(moves)
+                continue
+            dest = _unused_member_path(src, dest_dir, item)
+            os.rename(src, dest)
+            moved.append((src, dest))
+    except OSError:
+        for src, dest in reversed(moved):
+            try:
+                os.rename(dest, src)
+            except OSError as rollback_error:
+                if logger:
+                    logger.error('回滚解压产物失败 [%s]：%s', dest, rollback_error)
+        raise
+    os.rmdir(src_dir)
+    return {os.path.basename(src): os.path.basename(dst) for src, dst in moved}
 
 
-def _move_contents_up(src_dir: str, dest_dir: str):
-    if not os.path.isdir(src_dir) or not os.path.exists(src_dir):
-        return
-    mk_if_not_exit(dest_dir)
-    for item in os.listdir(src_dir):
-        src = os.path.join(src_dir, item)
-        dest = os.path.join(dest_dir, item)
-        while os.path.exists(dest):
-            dest += '(1)'
-        shutil.move(src, dest)
-
-
-def _cleanup_staging_dirs(work_root: str):
-    if not os.path.isdir(work_root):
-        return
-    for name in list(os.listdir(work_root)):
-        if not app_paths.is_staging_dir_name(name):
-            continue
-        staging = os.path.join(work_root, name)
-        if not os.path.isdir(staging):
-            continue
-        _move_contents_up(staging, work_root)
-        shutil.rmtree(staging, ignore_errors=True)
-
-
-@Timeline_AOP
 def pre_filter(timeline: Timeline):
-    if not _should_apply_content_filter(timeline):
-        return None
-    zip: Zip = timeline.get_current_record().output_file
-    newzip = copy.deepcopy(zip)
-    file_list = filter.pre_filter(zip.file_list)
-    if file_list is None:
-        return None
-    newzip.file_list = file_list
-    return newzip
+    archive = timeline.get_current_record().output_file
+    if not isinstance(archive, Zip):
+        return
+    archive.selected_members = None
+    archive.deferred_audio_filter = False
+    if not archive.is_namelist_current() or not _should_apply_content_filter(timeline):
+        return
+    info = archive.compression_ratio_info
+    manifest = info.get('manifest', ())
+    sizes = dict(manifest)
+    reliable_sizes = bool(sizes) and len(sizes) == len(manifest)
+    if not reliable_sizes and any(filter_module._MP3_PATTERN.search(n) for n in archive.file_list):
+        archive.deferred_audio_filter = True
+        return
+    kept = filter.pre_filter(archive.file_list, sizes=sizes if reliable_sizes else None)
+    # When the original will be removed, inspect excluded members on disk first.
+    if kept and (archive.del_after_unzip or not reliable_sizes or any(
+            not filter_module._AUDIO_PATTERN.search(n) and filter._matches_file(n)
+            for n in archive.file_list)):
+        archive.deferred_audio_filter = True
+        return
+    if kept is not None:
+        archive.selected_members = frozenset(kept)
+
+
+def _filter_staged_output(path, matcher, actual):
+    root = Path(path)
+    files = {name: root / name for name in actual}
+    kept = matcher.pre_filter(list(files), root=root, sizes=actual)
+    if kept is None:
+        return
+    if not kept:
+        raise OSError('全部文件均被过滤，已保留源包')
+    for name in files.keys() - set(kept):
+        pause_checkpoint()
+        file_safety.require_plain(files[name])
+        files[name].unlink()
+        del actual[name]
+        parent = files[name].parent
+        while parent != root and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
 
 
 def _timeline_has_successful_unzip_ancestor(timeline: Timeline | None) -> bool:
@@ -2047,7 +2152,7 @@ def _cleanup_failed_unzip_output(
                 )
             return
 
-        if existed_before and not _is_staging_unzip_path(norm):
+        if existed_before:
             if logger:
                 logger.info(
                     '解压失败，保留解压前已存在的目录："{}"'.format(norm),
@@ -2123,19 +2228,144 @@ def _restore_volume_original_names(zip_obj: Zip):
             logger.warning('还原分卷原名失败: {}'.format(err))
 
 
+def _volumes_ready(paths):
+    return len(paths) < 2 or file_safety.can_delete_all(paths)
+
+
+def _source_snapshot(archive):
+    result = {}
+    for path in archive.volumes or [archive.path]:
+        file_safety.require_plain(path)
+        info = os.stat(path)
+        result[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return result
+
+
+def _promote_staging(src, dest):
+    # Both paths are siblings. Windows rename refuses an occupied destination.
+    file_safety.require_plain(src)
+    file_safety.require_plain(dest)
+    if os.path.lexists(dest):
+        raise FileExistsError(dest)
+    os.rename(src, dest)
+
+
+def _published_files_intact(output, expected, renamed):
+    if not expected:
+        return False
+    for name, snapshot in expected.items():
+        pause_checkpoint()
+        head, _, tail = name.partition('/')
+        target = Path(output, renamed.get(head, head), tail)
+        file_safety.require_plain(target)
+        if _published_identity(target) != snapshot:
+            return False
+    return True
+
+
+_published_identity = file_ops._published_identity
+
+
+def _verify_output_before_delete(archive, actual):
+    """Check each member occurrence, including 7-Zip -aou suffixes."""
+    from collections import Counter
+    info = archive.compression_ratio_info
+    if not info.get('manifest') or not archive.is_namelist_current():
+        _, info = unzipper.driver.get_namelist(
+            archive.path, archive.pw_list[0], archive.jap, archive.covered,
+            archive.format_type, archive.current_recognition())
+    manifest = info.get('manifest', ())
+    if not manifest or len(manifest) != info.get('member_count'):
+        return False
+
+
+    def key(name):
+        return '/'.join(p for p in name.replace('\\', '/').casefold().split('/') if p not in ('', '.'))
+
+    def matches(entries):
+        remaining = Counter((key(name), size) for name, size in entries)
+        if len(actual) != len(entries):
+            return False
+        extras = []
+        for name, size in actual.items():
+            pair = (key(name), size)
+            if remaining[pair]:
+                remaining[pair] -= 1
+            else:
+                extras.append(pair)
+        for name, size in extras:
+            stem, ext = os.path.splitext(name)
+            base, sep, index = stem.rpartition('_')
+            pair = (base + ext, size)
+            if not sep or not index.isdecimal() or not remaining[pair]:
+                return False
+            remaining[pair] -= 1
+        return not any(remaining.values())
+
+    if matches(manifest):
+        return True
+    selected = archive.selected_members
+    return bool(selected and matches([(n, s) for n, s in manifest if n in selected]))
+
+
 @Timeline_AOP
 def unzip(timeline: Timeline):
     zip: Zip = timeline.get_current_record().output_file
     output_path, merge_mode = _resolve_unzip_output_path(zip)
-    output_existed_before = os.path.exists(output_path)
+    output_existed_before = os.path.lexists(output_path)
+    verify_filter = getattr(zip, "deferred_audio_filter", False) or zip.selected_members is not None or (
+        not zip.is_namelist_current() and _should_apply_content_filter(timeline)
+    )
+    owned_output = None
     succeeded = False
     try:
+        if zip.selected_members == frozenset():
+            logger.warning('全部文件均被过滤，已保留源包 [%s]', zip.path)
+            return
+        if output_existed_before:
+            logger.error('暂存目录已存在，停止解压 [%s]', output_path)
+            return
+        before = _source_snapshot(zip) if zip.del_after_unzip else None
         if not unzipper.unzip(zip, output_path, conf.thread_threshold_mb, conf.thread_compression_ratio):
             return
-        succeeded = True
-        password.hit_password(passwords, zip.pw_list[0])
-
-        source_removed = False
+        owned_output = os.lstat(output_path)
+        if zip.partial_error:
+            # Publish recoverable files separately. Never merge, filter, or clean
+            # sources after an error, even if the member sizes happen to match.
+            file_safety.require_tree(output_path, checkpoint=pause_checkpoint)
+            recovered = _unused_member_path(output_path, zip.father, zip.filename + '_partial')
+            _promote_staging(output_path, recovered)
+            succeeded = True
+            _unregister_work_root(output_path)
+            timeline.partial_output = recovered
+            logger.error('解压不完整，已保留源包和部分产物：%s', recovered)
+            return None
+        timeline.partial_output = None
+        snapshots = {} if before else None
+        if before or verify_filter:
+            actual = unzipper._staged_sizes(Path(output_path), snapshots)
+        else:
+            file_safety.require_tree(output_path, checkpoint=pause_checkpoint)
+        renamed = {}
+        can_delete = False
+        if before:
+            try:
+                can_delete = before == _source_snapshot(zip) and _verify_output_before_delete(zip, actual)
+            except Exception as error:
+                logger.warning('无法完整核对产物：%s', error)
+            if not can_delete:
+                logger.warning('产物清单未通过完整性核对，已保留源压缩包：%s', zip.path)
+        if verify_filter:
+            try:
+                _filter_staged_output(output_path, filter, actual)
+            except OSError as err:
+                logger.error('解压预过滤失败 [%s]：%s', zip.path, err)
+                return
+        expected = None
+        if can_delete:
+            expected = snapshots if len(actual) == len(snapshots) else {
+                name: snapshots[name] for name in actual
+            }
         if merge_mode == 'same_name_staging':
             # 源压缩包保持原名与位置不动；仅当用户开启「解压后删除」时，先把暂存
             # 目录提升为与压缩包同名的作品文件夹，确认产物就位后再删源。
@@ -2143,9 +2373,9 @@ def unzip(timeline: Timeline):
             # 用户在作品目录里什么都看不到；旧实现还会在 work_root 已存在时照样
             # 删源却跳过移动。
             work_root = _legacy_top_work_root(zip)
-            if zip.del_after_unzip and os.path.isfile(zip.path) and not os.path.exists(work_root):
+            if can_delete and os.path.isfile(zip.path) and not os.path.exists(work_root):
                 try:
-                    shutil.move(output_path, work_root)
+                    _promote_staging(output_path, work_root)
                 except Exception as err:
                     if logger:
                         logger.error('提升解压产物失败，已保留源压缩包：[{}] -> [{}]: {}'.format(
@@ -2153,7 +2383,7 @@ def unzip(timeline: Timeline):
                 else:
                     _remap_work_root(output_path, work_root)
                     output_path = work_root
-                    source_removed = delete_file(zip.path)
+            can_delete = can_delete and output_path == work_root
         elif merge_mode == 'top_staging':
             work_root = _intended_top_work_root(zip)
             base = work_root
@@ -2161,7 +2391,7 @@ def unzip(timeline: Timeline):
             while os.path.exists(work_root):
                 work_root = f'{base}_{suffix}'
                 suffix += 1
-            shutil.move(output_path, work_root)
+            _promote_staging(output_path, work_root)
             _remap_work_root(output_path, work_root)
             output_path = work_root
         elif merge_mode == 'volume_staging':
@@ -2172,11 +2402,12 @@ def unzip(timeline: Timeline):
             while os.path.exists(work_root):
                 work_root = f'{base}({suffix})'
                 suffix += 1
-            shutil.move(output_path, work_root)
+            _promote_staging(output_path, work_root)
             _remap_work_root(output_path, work_root)
             output_path = work_root
         elif merge_mode is True:
-            _merge_directory_contents(output_path, zip.father)
+            renamed = _merge_directory_contents(output_path, zip.father)
+            succeeded = True
             _unregister_work_root(output_path)
             output_path = zip.father
             # 内层压缩包位于已登记的外层作品根时，zip.father 只是内容子目录，
@@ -2184,12 +2415,35 @@ def unzip(timeline: Timeline):
             if _is_nested_archive(zip) and not _under_work_root(zip.path):
                 _register_work_root(zip.father)
 
-        if zip.del_after_unzip and not source_removed:
-            for volume in (zip.volumes or [zip.path]):
-                delete_file(volume)
+        succeeded = True
+        if zip.queued_root:
+            zip.published_root = output_path
+        password.hit_password(passwords, zip.pw_list[0])
+        if can_delete:
+            try:
+                can_delete = (_published_files_intact(output_path, expected, renamed)
+                              and before == _source_snapshot(zip))
+            except OSError as error:
+                logger.warning('无法核对最终产物：%s', error)
+                can_delete = False
+            if not can_delete:
+                logger.warning('最终产物或源文件有变化，已保留源包：%s', zip.path)
+        if before and not can_delete:
+            timeline.cleanup_pending = True
+        if can_delete:
+            paths = list(before)
+            if not _volumes_ready(paths):
+                timeline.cleanup_pending = True
+                logger.warning('分卷存在占用或无法删除，已保留整组源文件')
+                return output_path
+            for volume in paths:
+                if before[volume] != _published_identity(Path(volume)) or not delete_file(volume):
+                    timeline.cleanup_pending = True
+                    logger.warning('已解压，但源文件清理未完成：%s', volume)
+                    break
         return output_path
     finally:
-        if not succeeded:
+        if not succeeded and owned_output is not None and _same_staging(output_path, owned_output):
             _cleanup_failed_unzip_output(
                 output_path,
                 zip,
@@ -2199,15 +2453,40 @@ def unzip(timeline: Timeline):
         _restore_volume_original_names(zip)
 
 
+def _selected_subdir(timeline):
+    """Keep explicit library subdirectories separate from work-level metadata lookup."""
+    path = timeline.get_current_path()
+    if not path or not os.path.isdir(path) or any(r.ops == 'unzip' for r in timeline.records):
+        return False
+    original = timeline.records[0].input_file.path
+    if not original or _work_root_key(path) != _work_root_key(original):
+        return False
+    root = _work_root_path(path) if getattr(conf, "output_path", None) else None
+    return bool(root and _work_root_key(root) != _work_root_key(path))
+
+
+def _single_input(timeline):
+    path = timeline.get_current_path()
+    # A real extracted directory is a work root. A pending nested ZIP is not
+    # an explicitly selected loose file.
+    return (path and not os.path.isdir(path)
+            and not any(r.ops == 'unzip' for r in timeline.records))
+
+
 def archive_loop():
     prepare_archive_queue()
     flattened_roots: set[str] = set()
     for timeline in timelines:
+        pause_checkpoint()
         current_ops = timeline.get_current_record().ops
         if _timeline_step_failed(timeline) and current_ops != 'archive_failed':
             continue
+        if _single_input(timeline) or _selected_subdir(timeline):
+            continue
         root = _resolve_task_work_root(timeline.get_current_path())
         root_key = _work_root_key(root)
+        if root and os.path.isdir(root):
+            file_safety.require_tree(root)
         if not root_key or root_key in flattened_roots:
             continue
         if _pending_unzip_under_work_root(root):
@@ -2217,8 +2496,11 @@ def archive_loop():
             _flatten_work_root(root)
     processed_roots: set[str] = set()
     for timeline in timelines:
+        pause_checkpoint()
         current_ops = timeline.get_current_record().ops
         if _timeline_step_failed(timeline) and current_ops != 'archive_failed':
+            continue
+        if _single_input(timeline) or _selected_subdir(timeline):
             continue
         target_path = _resolve_task_work_root(timeline.get_current_path())
         if not target_path:
@@ -2316,6 +2598,8 @@ def _prune_companion_timelines(completed_roots: set[str]):
 
 def prune_after_step(step: str):
     """在当前工作流步骤全部跑完后，移除该步骤成功的任务。"""
+    if step in ('recognize', 'convert_lyrics'):
+        return
     completed_roots = _collect_completed_work_root_keys(step)
     if step == 'rename':
         _prune_successful_timelines('rename', succeeded_roots=_last_rename_succeeded_roots)
@@ -2339,6 +2623,10 @@ def _work_root_path(path: str | None, *, allow_external: bool = False) -> str | 
         return None
     output = os.path.normpath(conf.output_path)
     path_norm = os.path.normpath(path)
+    # A newly created extraction directory can be deeper than a library work.
+    owned = _under_work_root(path_norm)
+    if owned and workflow_context.state.preferred_work_root_name(owned):
+        return owned
     if file_ops.is_path_under(output, path_norm):
         if os.path.normcase(path_norm) == os.path.normcase(output):
             if allow_external and file_ops.is_dir_path(path_norm):
@@ -2359,9 +2647,8 @@ def _work_root_path(path: str | None, *, allow_external: bool = False) -> str | 
         return work_root
 
     # 音声库之外：命中就地解压的工作目录（尚未移入音声库的作品）
-    in_place_root = _under_work_root(path_norm)
-    if in_place_root:
-        return in_place_root
+    if owned:
+        return owned
 
     if allow_external:
         if file_ops.is_dir_path(path_norm):
@@ -2461,6 +2748,8 @@ def _move_into_library(work_path: str, dest_dir: str) -> str | None:
     if not work_path or not dest_dir or not file_ops.path_exists(work_path):
         return None
     dest_dir = os.path.normpath(dest_dir)
+    file_safety.require_plain(dest_dir)
+    file_safety.require_tree(work_path)
     preferred = _preferred_work_root_basename(work_path)
     actual = os.path.basename(os.path.normpath(work_path.rstrip(' \\')))
     if preferred == actual:
@@ -2479,6 +2768,8 @@ def _move_into_library(work_path: str, dest_dir: str) -> str | None:
         return dest
     try:
         return file_ops.move_path(work_path, dest)
+    except file_ops.SourceCleanupPending:
+        raise
     except (OSError, shutil.Error) as err:
         if logger:
             logger.error('移入目标库失败 [{}] -> [{}]: {}'.format(work_path, dest, err))
@@ -2563,7 +2854,7 @@ def unnest(timeline: Timeline):
         return path
 
     mk_if_not_exit(work_root)
-    _cleanup_staging_dirs(work_root)
+    # Successful attempts already publish their output. Names alone do not prove ownership.
     work_root = _flatten_work_root(work_root)
     return work_root
 
@@ -2581,6 +2872,18 @@ def archive(timeline: Timeline):
 
 
 def _relocate_work_to_library(timeline: Timeline):
+    # Re-checking the RJ during filter/rename does not clean the old source.
+    try:
+        return _relocate_work(timeline)
+    except file_ops.SourceCleanupPending as err:
+        timeline.move_cleanup_pending = True
+        _remap_work_root(err.source, err.target)
+        logger.warning('目标复制完成，源目录清理未完成：%s -> %s (%s)',
+                       err.source, err.target, err.__cause__)
+        return err.target
+
+
+def _relocate_work(timeline: Timeline):
     """识别 RJ 并将作品移入音声库；未识别则移入资源库。"""
     current_path = timeline.get_current_path()
     if not current_path:
@@ -2695,9 +2998,10 @@ def _find_rj_for_timeline(timeline: Timeline) -> str | None:
     """从时间线记录与解压目录中寻找 RJ 号。"""
     scores: dict[str, tuple[int, str]] = {}
 
+    archives = timeline.get_all_input_archives() + timeline.get_all_output_archives()
     names: list[str] = []
     all_file_paths: list[str] = []
-    for archive in timeline.get_all_input_archives() + timeline.get_all_output_archives():
+    for archive in archives:
         names.append(archive.name)
         all_file_paths.extend(getattr(archive, 'file_list', []))
 
@@ -2714,7 +3018,7 @@ def _find_rj_for_timeline(timeline: Timeline) -> str | None:
         file_paths=all_file_paths,
     )
 
-    for archive in timeline.get_all_input_archives() + timeline.get_all_output_archives():
+    for archive in archives:
         rj = getattr(archive, 'RJ_code', None)
         if not rj:
             continue
@@ -2787,10 +3091,10 @@ def _should_apply_content_filter(timeline: Timeline) -> bool:
     return False
 
 
-def _append_step_record(timeline: Timeline, ops: str):
+def _append_step_record(timeline: Timeline, ops: str, *, output_path: str | None = None):
     record = timeline.get_current_record()
     input_archive = record.output_file or record.input_file
-    path = timeline.get_current_path()
+    path = output_path or timeline.get_current_path()
     output = Archive(path) if path else input_archive
     if input_archive:
         extend(output, input_archive)
@@ -2800,6 +3104,7 @@ def _append_step_record(timeline: Timeline, ops: str):
 def filter_loop():
     seen_roots: set[str] = set()
     for timeline in timelines:
+        pause_checkpoint()
         current_ops = timeline.get_current_record().ops
         if _timeline_step_failed(timeline) and current_ops != 'filter_failed':
             continue
@@ -2813,12 +3118,43 @@ def filter_loop():
             _append_step_record(timeline, 'post_filter_skip')
             continue
 
+        if _single_input(timeline):
+            path = timeline.get_current_path()
+            try:
+                op = 'post_filter_skip'
+                if (_should_apply_content_filter(timeline)
+                        and filter.pre_filter([os.path.basename(path)]) == []
+                        and not filter_module._AUDIO_PATTERN.search(path)
+                        and not filter_module.protected_archive(path)):
+                    filter._delete_path(path)
+                    op = 'post_filter'
+                _append_step_record(timeline, op)
+            except (OSError, filter_module.FilterDeleteError) as error:
+                logger.error('单文件过滤失败：%s', error)
+                _append_step_record(timeline, 'filter_failed')
+            progress_ui.add2lis(timelines)
+            continue
+
+        if _selected_subdir(timeline):
+            try:
+                if _should_apply_content_filter(timeline):
+                    post_filter(timeline)
+                else:
+                    _append_step_record(timeline, 'post_filter_skip')
+            except (OSError, filter_module.FilterDeleteError) as error:
+                logger.error('子目录过滤失败：%s', error)
+                _append_step_record(timeline, 'filter_failed')
+            progress_ui.add2lis(timelines)
+            continue
+
         # 与重命名一致：内层解压未完成时先推迟，避免在无 RJ 前缀时误跳过过滤
         work_root = (
             _work_root_path(timeline.get_current_path())
             or _rename_root_path(timeline.get_current_path())
             or timeline.get_current_path()
         )
+        if work_root and os.path.isdir(work_root):
+            file_safety.require_tree(work_root)
         if work_root and _pending_unzip_under_work_root(work_root):
             if logger:
                 logger.info(
@@ -2890,7 +3226,7 @@ def filter_loop():
 
 @Timeline_AOP
 def post_filter(timeline: Timeline):
-    input_path = (
+    input_path = timeline.get_current_path() if _selected_subdir(timeline) else (
         _work_root_path(timeline.get_current_path())
         or _rename_root_path(timeline.get_current_path())
         or timeline.get_current_path()
@@ -2908,8 +3244,11 @@ def rename_loop():
     seen_roots = set()
     succeeded_roots = set()
     for timeline in timelines:
+        pause_checkpoint()
         current_ops = timeline.get_current_record().ops
         if _timeline_step_failed(timeline) and current_ops != 'rename_failed':
+            continue
+        if _single_input(timeline) or _selected_subdir(timeline):
             continue
         # 未识别 RJ 已移入资源库的作品不参与重命名（不在音声库内，且应保持原样）
         if _is_in_resource_library(timeline.get_current_path()):
@@ -2929,6 +3268,7 @@ def rename_loop():
                 _append_step_record(timeline, 'rename_failed')
             continue
         rename_root = narrowed
+        file_safety.require_tree(rename_root)
         root_key = os.path.normcase(rename_root)
         if root_key in seen_roots:
             continue
@@ -3038,9 +3378,13 @@ def _scraper_proxies() -> dict[str, str] | None:
 
 
 def _resolve_rj_for_timeline_root(root: str, timeline: Timeline) -> str | None:
-    rj = audio_tagger.resolve_rj_for_folder(root)
+    rj = audio_tagger.resolve_rj_for_folder(os.path.dirname(root) if os.path.isfile(root) else root)
     if rj:
         return rj
+    if _selected_subdir(timeline):
+        rj = audio_tagger.resolve_rj_for_folder(_work_root_path(root))
+        if rj:
+            return rj
     record = timeline.get_current_record()
     for archive in (record.output_file, record.input_file):
         if not archive:
@@ -3054,13 +3398,14 @@ def _resolve_rj_for_timeline_root(root: str, timeline: Timeline) -> str | None:
 
 def _iter_unique_audio_work_roots(
         retry_failed_op: str | None = None, *, action_label: str = '音频处理',
-        skip_op: str | None = None):
+        skip_op: str | None = None, allow_without_rj: bool = False):
     seen_roots: set[str] = set()
     for timeline in timelines:
         current_ops = timeline.get_current_record().ops
         if _timeline_step_failed(timeline) and current_ops != retry_failed_op:
             continue
-        if _is_in_resource_library(timeline.get_current_path()):
+        path = timeline.get_current_path()
+        if not allow_without_rj and _is_in_resource_library(path):
             if logger and skip_op:
                 logger.info(
                     '未识别 RJ 号，已跳过{}："{}"'.format(
@@ -3071,10 +3416,11 @@ def _iter_unique_audio_work_roots(
             if skip_op:
                 _append_step_record(timeline, skip_op)
             continue
-        root = _rename_root_path(timeline.get_current_path())
-        if not root or not file_ops.is_dir_path(root):
+        single = _single_input(timeline) or _selected_subdir(timeline)
+        root = path if single else _rename_root_path(path)
+        if not root or (not single and not allow_without_rj and not file_ops.is_dir_path(root)):
             continue
-        if not _resolve_rj_for_timeline_root(root, timeline):
+        if not allow_without_rj and not _resolve_rj_for_timeline_root(root, timeline):
             if logger and skip_op:
                 logger.info(
                     '未识别 RJ 号，已跳过{}："{}"'.format(
@@ -3098,6 +3444,7 @@ def convert_audio_loop():
         for timeline, root in _iter_unique_audio_work_roots(
                 'convert_audio_failed', action_label='转flac',
                 skip_op='convert_audio_skip'):
+            pause_checkpoint()
             try:
                 convert_audio(timeline)
             except Exception as err:
@@ -3118,7 +3465,8 @@ def convert_audio_loop():
 @Log_AOP
 @Timeline_AOP
 def convert_audio(timeline: Timeline):
-    root = _rename_root_path(timeline.get_current_path())
+    path = timeline.get_current_path()
+    root = path if _single_input(timeline) or _selected_subdir(timeline) else _rename_root_path(path)
     if not root:
         return None
     cfg = conf.audio_convert_config
@@ -3150,17 +3498,35 @@ def convert_audio(timeline: Timeline):
             )
         _append_step_record(timeline, 'convert_audio_failed')
         return None
+    pipeline = config.build_run_pipeline(
+        'convert_audio', auto_next=getattr(conf, 'auto_next', False),
+        workflow_steps=getattr(conf, 'workflow_steps', None))
+    skipped = []
+    timeline.skipped_flac = 0
+    timeline.retained_audio = False
     ok, total = audio_convert.convert_work_folder(
         root,
         cfg,
+        pending_files=pending,
+        copy_tags=('tag_audio' not in pipeline or (
+            os.path.isfile(root) and getattr(conf, 'audio_tag_config', {}).get('embed_lyrics'))),
+        tools=(flac_bin, ffmpeg_bin),
+        skipped=skipped,
+        recycle_source=(lambda src: delete_file(src, force_recycle=True))
+        if getattr(conf, 'logical_deletion', False) else None,
         log=logger.info if logger else None,
     )
-    if total == 0:
-        if logger:
-            logger.info(
-                '未发现待转换音频，已跳过："{}"'.format(os.path.normpath(root))
-            )
-    elif ok < total:
+    skipped = set(skipped)
+    timeline.skipped_flac = len(skipped)
+    if not total and logger:
+        logger.info('未发现待转换音频，已跳过：%s', root)
+    if not total or len(skipped) == total:
+        _append_step_record(timeline, 'convert_audio_skip')
+        return None
+    timeline.retained_audio = bool(total and ok == total and cfg.get('delete_source', True)
+                                   and any(os.path.isfile(p) and os.path.splitext(p)[0] + ".flac" not in skipped
+                                           for p in pending))
+    if ok < total:
         if logger:
             logger.error(
                 '转flac未全部成功："{}"（{}/{}）'.format(
@@ -3171,11 +3537,90 @@ def convert_audio(timeline: Timeline):
         return None
     elif logger:
         logger.info(
-            '转flac完成："{}"（{}/{}）'.format(
-                os.path.normpath(root), ok, total,
+            '转flac完成："{}"（转换 {}，跳过 {}）'.format(
+                os.path.normpath(root), ok - len(skipped), len(skipped),
             )
         )
+    if pending == [root]:
+        target = os.path.splitext(root)[0] + '.flac'
+        if os.path.isfile(target):
+            return target
     return root
+
+
+def convert_lyrics_loop():
+    processed = set()
+    moved_sources = {}
+    batch_sidecars = set()
+    completed = []
+
+    def recycle_source(path):
+        return delete_file(str(path), force_recycle=True)
+
+    for timeline in timelines:
+        pause_checkpoint()
+        current = timeline.get_current_record()
+        if _timeline_step_failed(timeline) and current.ops != 'convert_lyrics_failed':
+            continue
+        source = timeline.get_current_path()
+        if not source:
+            continue
+        written = failed = 0
+        converted_sidecars = set()
+        verified_lrc = False
+        root = Path(moved_sources.get(Path(source).resolve(), source))
+        for original, destination, outcome in subtitle_script.convert_task(
+                root, conf, processed, recycle_source, preferred_sidecars=converted_sidecars):
+            if outcome in ('written', 'recycled', 'text', 'lrc_current', 'exists'):
+                converted_sidecars.add(destination)
+            if outcome in ('renamed', 'text', 'title'):
+                written += 1
+                if outcome == 'renamed':
+                    moved_sources[original.resolve()] = str(destination)
+                if logger:
+                    label = {'renamed': '文件名', 'text': '字幕正文', 'title': '音频标题'}[outcome]
+                    logger.info(f'已转换{label}："{destination}"')
+            elif outcome in ('written', 'recycled'):
+                written += 1
+                if outcome == 'recycled':
+                    moved_sources[original.resolve()] = str(destination)
+                if logger:
+                    logger.info(f'已转换字幕："{destination}"')
+                    if outcome == 'recycled':
+                        logger.info(f'原字幕已移入逻辑回收站："{original}"')
+            elif outcome == 'lrc_current':
+                verified_lrc = True
+                if logger:
+                    logger.info(f'已确认 LRC 时间戳为两位小数（10 毫秒）："{destination}"')
+            elif outcome == 'exists':
+                if logger:
+                    logger.info(f'目标字幕已存在，跳过："{destination}"')
+            else:
+                failed += 1
+                if logger:
+                    logger.error(f'字幕转换失败：{outcome}（{original}）')
+        replacement = moved_sources.get(Path(source).resolve())
+        if replacement:
+            replacement = moved_sources.get(Path(replacement).resolve(), replacement)
+        if failed:
+            op = 'convert_lyrics_failed'
+        elif written or replacement:
+            op = 'convert_lyrics'
+        elif verified_lrc:
+            op = 'convert_lyrics_current'
+        else:
+            op = 'convert_lyrics_skip'
+        if not failed:
+            batch_sidecars.update(converted_sidecars)
+            completed.append(timeline)
+        _append_step_record(timeline, op, output_path=replacement)
+    # Deduplication spans rows. A subtitle row may have handled an audio row's
+    # target already. Only rank files the normal per-track matcher accepts.
+    preferred = frozenset(batch_sidecars)
+    for timeline in completed:
+        timeline.converted_sidecars = preferred
+    if progress_ui != 'not initialized':
+        progress_ui.add2lis(timelines)
 
 
 def tag_audio_loop():
@@ -3183,7 +3628,9 @@ def tag_audio_loop():
     try:
         for timeline, root in _iter_unique_audio_work_roots(
                 'tag_audio_failed', action_label='写入元数据',
-                skip_op='tag_audio_skip'):
+                skip_op='tag_audio_skip',
+                allow_without_rj=bool(getattr(conf, 'audio_tag_config', {}).get('embed_lyrics'))):
+            pause_checkpoint()
             try:
                 tag_audio(timeline)
             except Exception as err:
@@ -3201,15 +3648,63 @@ def tag_audio_loop():
         _stop_disk_monitor(monitor)
 
 
+def _tag_config_for_timeline(timeline):
+    converted = getattr(timeline, 'converted_sidecars', None)
+    if converted and timeline.get_current_record().ops in _STEP_SUCCESS_OPS['convert_lyrics']:
+        return {**conf.audio_tag_config, 'converted_sidecars': converted}
+    return conf.audio_tag_config
+
+
+def _tag_lyrics_only(timeline: Timeline, path: str):
+    ok, total = audio_tagger.embed_lyrics_in_task(
+        path, _tag_config_for_timeline(timeline), log=logger.info if logger else None,
+    )
+    if total == 0:
+        if logger:
+            logger.info(f'未找到可内嵌的同名歌词："{path}"')
+        _append_step_record(timeline, 'tag_audio_skip')
+        return None
+    if ok != total:
+        _append_step_record(timeline, 'tag_audio_failed')
+        return None
+    return path
+
+
+def _single_audio_rj(path, timeline):
+    # Loose tracks can share a directory with unrelated works. Never infer
+    # their identity from siblings, cover files or bare track numbers.
+    record = timeline.get_current_record()
+    archive = record.output_file or record.input_file
+    for text in (getattr(archive, 'note', None), Path(path).name, Path(path).parent.name):
+        code = file_ops.parse_rj_code(text or '', allow_bare=False)
+        if code:
+            return code.upper()
+    return None
+
+
 @Log_AOP
 @Timeline_AOP
 def tag_audio(timeline: Timeline):
-    root = _rename_root_path(timeline.get_current_path())
+    path = timeline.get_current_path()
+    embed_lyrics = bool(getattr(conf, 'audio_tag_config', {}).get('embed_lyrics'))
+    single_embed = embed_lyrics and path and os.path.isfile(path)
+    root = path if single_embed or _single_input(timeline) or _selected_subdir(timeline) else _rename_root_path(path)
     if not root:
         _append_step_record(timeline, 'tag_audio_failed')
         return None
-    rj = _resolve_rj_for_timeline_root(root, timeline)
+    if embed_lyrics and _is_in_resource_library(root):
+        return _tag_lyrics_only(timeline, root)
+    if single_embed:
+        extensions = conf.audio_tag_config.get('extensions') or audio_tagger.TagConfig.extensions
+        if Path(root).suffix.lower() not in {ext.lower() for ext in extensions}:
+            _append_step_record(timeline, 'tag_audio_skip')
+            return None
+        rj = _single_audio_rj(root, timeline)
+    else:
+        rj = _resolve_rj_for_timeline_root(root, timeline)
     if not rj:
+        if embed_lyrics:
+            return _tag_lyrics_only(timeline, root)
         if logger:
             logger.warning(
                 '未找到 RJ 号，已跳过写入元数据："{}"'.format(os.path.normpath(root))
@@ -3220,9 +3715,18 @@ def tag_audio(timeline: Timeline):
         _append_step_record(timeline, 'tag_audio_failed')
         return None
 
-    scraper = get_shared_scraper(conf.renamer_config)
-    metadata = scraper.scrape_metadata(rj)
+    try:
+        scraper = get_shared_scraper(conf.renamer_config)
+        metadata = scraper.scrape_metadata(rj)
+    except Exception as error:
+        if not single_embed:
+            raise
+        if logger:
+            logger.warning('获取作品元数据失败，仅尝试内嵌歌词：%s：%s', rj, error)
+        return _tag_lyrics_only(timeline, root)
     if not metadata or not metadata.get('work_name'):
+        if embed_lyrics:
+            return _tag_lyrics_only(timeline, root)
         if logger:
             logger.warning('未获取到 DLsite 元数据，已跳过写入元数据：{}'.format(rj))
         _append_step_record(timeline, 'tag_audio_failed')
@@ -3242,10 +3746,14 @@ def tag_audio(timeline: Timeline):
                     '封面下载失败，将仅写入文本标签：{}：{}'.format(rj, err)
                 )
 
+    tag_config = _tag_config_for_timeline(timeline)
+    if (getattr(conf, 'subtitle_script_enabled', False)
+            and timeline.get_current_record().ops.startswith('convert_lyrics')):
+        tag_config = {**tag_config, 'preserve_track_title': True}
     ok, total = audio_tagger.tag_work_folder(
         root,
         metadata,
-        conf.audio_tag_config,
+        tag_config,
         cover_bytes=cover_bytes or None,
         log=logger.info if logger else None,
     )
@@ -3276,6 +3784,7 @@ def create_timeline(files):
     """拖入时仅加入工作区，不做扫描或解压。"""
     added = 0
     for file in files:
+        file_safety.require_plain(file)
         if _is_path_queued(file):
             continue
         _prepare_user_rescan(file)
@@ -3299,29 +3808,40 @@ def _recycle_directory(file_path: str) -> str:
                 child = os.path.join(dest, name)
                 while file_ops.path_exists(child) and not file_ops.is_dir_path(child):
                     child += '(1)'
+                file_safety.require_plain(child)
                 os.makedirs(child, exist_ok=True)
                 dest = child
     return dest
 
 
-def delete_file(file_path) -> bool:  # 删除方法，若配置逻辑删除则丢进回收文件夹
+def _move_to_recycle(src, dest):
+    file_ops._exclusive_move(src, dest)
+
+
+def delete_file(file_path, *, force_recycle=False) -> bool:
     if not file_path or not os.path.exists(file_path):
         return True
     dest_item = ''
+    recycle = force_recycle or conf.logical_deletion
     try:
+        file_safety.require_plain(file_path)
+        if os.path.isdir(file_path):
+            file_safety.require_tree(file_path)
+        if recycle:
+            file_safety.require_plain(conf.recycle_path)
         file_ops.clear_shell_folder_attributes(file_path)
-        if conf.logical_deletion:
+        if recycle:
             dest = _recycle_directory(file_path)
             dest_item = os.path.join(dest, os.path.basename(file_path.rstrip('\\')))
             if os.path.isdir(file_path):
-                while os.path.exists(dest_item):
+                while os.path.lexists(dest_item):
                     dest_item += '(1)'
-                shutil.move(file_path, dest_item)
+                _move_to_recycle(file_path, dest_item)
             else:
-                while os.path.exists(dest_item):
+                while os.path.lexists(dest_item):
                     base, ext = os.path.splitext(dest_item)
                     dest_item = base + '(1)' + ext
-                shutil.move(file_path, dest_item)
+                _move_to_recycle(file_path, dest_item)
         else:
             if os.path.isdir(file_path):
                 def _rmtree_onerror(func, path, exc_info):
@@ -3337,7 +3857,7 @@ def delete_file(file_path) -> bool:  # 删除方法，若配置逻辑删除则�
         if not os.path.exists(file_path):
             return True
         if logger:
-            if conf.logical_deletion:
+            if recycle:
                 logger.error(
                     '移入回收站失败，已保留原文件："{}" -> "{}": {}'.format(
                         os.path.normpath(file_path),
@@ -3391,6 +3911,12 @@ def _discard_wrapper_dir(dir_path: str):
     """拍平套娃后，将空外壳移入内置回收站（逻辑删除）或永久删除。"""
     if not dir_path or not file_ops.path_exists(dir_path):
         return
+    if os.path.isdir(dir_path):
+        if not conf.logical_deletion:
+            os.rmdir(dir_path)
+            return
+        if os.listdir(dir_path):
+            return
     delete_file(dir_path)
 
 
@@ -3399,6 +3925,7 @@ def reload():
     new_passwords = password.read_password()
     new_filter = filter_module.Filter(
         new_conf.filter_kw, new_conf.filter_dir, logger,
+        user_patterns=compile_user_filter_patterns(new_conf.filter_rules, new_conf.filter_extensions),
     )
     new_renamer = dlrenamer.ez_client.ensure_client(new_conf.renamer_config)
     bind_runtime_services(
@@ -3407,8 +3934,6 @@ def reload():
         filter_service=new_filter,
         rename_service=new_renamer,
     )
-    if unzipper is not None:
-        unzipper.set_seven_z_mmt(new_conf.seven_z_mmt)
 
 
 def reload_passwords(password_list: list | None = None):

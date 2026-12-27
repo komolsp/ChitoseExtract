@@ -115,7 +115,8 @@ class VolumeIndex:
         picked_key = tuple(sorted(v.lower() for v in picked))
         for _item_score, vols, normalizer in unique:
             if tuple(sorted(v.lower() for v in vols)) == picked_key:
-                if normalizer is None:
+                # 7-Zip locates .part2.rar from the original .part1.exe name.
+                if normalizer is None or vols[0].lower().endswith('.exe'):
                     return vols
                 return normalizer(self.dirname, vols)
         return normalize.normalize_disguised_split(self.dirname, picked)
@@ -326,9 +327,24 @@ def _volume_part_indices(volumes: list[str]) -> list[int]:
     return indices
 
 
+def missing_rar_part(volumes: list[str]) -> int | None:
+    """返回同名 partN RAR 分卷组中第一个断号。"""
+    parts = [parse.parse_rar_part(os.path.basename(path)) for path in volumes]
+    if not parts or any(part is None for part in parts):
+        return None
+    if len({stem.casefold() for stem, _ in parts}) != 1:
+        return None
+    for expected, actual in enumerate(sorted({number for _, number in parts}), 1):
+        if expected < actual:
+            return expected
+    return None
+
+
 def is_complete_volume_group(volumes: list[str]) -> bool:
-    """分卷组须含首卷（part1 / .001 等），否则首拖入时易误建残缺任务。"""
+    """检查首卷以及同名 partN RAR 分卷中的断号。"""
     if len(volumes) < 2:
+        return False
+    if missing_rar_part(volumes) is not None:
         return False
     basenames = [os.path.basename(path) for path in volumes]
     classic_main = next(

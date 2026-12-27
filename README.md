@@ -1,233 +1,138 @@
-# ChitoseExtract v1.04
+# 千岁解压 · ChitoseExtract 2.0
 
 面向 **DLsite 同人音声** 的 Windows 桌面批处理工具。
----
-图形化主程序和配置界面。
 
-主要基于[prekikoeru](https://github.com/Sakyoriii/prekikoeru)和[dlsite-doujin-renamer](https://github.com/yodhcn/dlsite-doujin-renamer)进行扩展功能，修复bug和提升易用性。
+把压缩包拖进窗口，千岁解压可以一路完成解压、归档、过滤和重命名。已经整理好的音声也可以直接拖进来，只转 FLAC、转换字幕，或给音轨写入封面和歌词。
 
-主要开发方式为鞭打ai
+2.0 使用 Rust GPUI 重写了桌面界面，保留 Python 处理引擎。项目基于 [prekikoeru](https://github.com/Sakyoriii/prekikoeru) 和 [dlsite-doujin-renamer](https://github.com/yodhcn/dlsite-doujin-renamer) 扩展而来。
 
----
+[下载发行版](https://github.com/komolsp/ChitoseExtract/releases) · [从旧版迁移](#从旧版迁移) · [从源码构建](#从源码构建) · [详细操作说明](prototype-gpui/README.md)
+
+![千岁解压 2.0 主窗口，任务队列显示 ZIP、7z、后缀不符的压缩包和文件夹](assets/screenshots/main.png)
+
+上图使用演示文件。即使扩展名是 `.bin`，千岁解压也能识别出其中的 ZIP 压缩包，并提示「后缀不符」。
+
+## 快速开始
+
+适用于 Windows 10 / 11（64 位）。使用发行版时无需另装 Python 或 Rust。解压和字幕转换可以离线使用，在线获取作品信息需要访问 DLsite。
+
+1. 完整解压 2.0 发行包，保持 `千岁解压.exe` 和 `chitose-engine` 文件夹在同一目录，双击主程序。
+2. 打开 **设置 → 路径**，确认音声库、资源库和回收站的位置。首次运行会在当前用户的配置目录下创建默认文件夹，大批量处理前建议先选好空间充足的磁盘。
+3. 拖入文件或文件夹。双击任务行可以补填 RJ 号或一次性密码，按 Enter 保存。
+4. 选择起始步骤，确认 **自动后续** 的开关状态，点击 **启动**。运行中可以暂停和继续。
+
+> **第一次使用**，建议拿一份副本试跑。关闭「自动后续」，选择「文件识别」，就能先查看识别结果。确认无误后，可在同一队列中选择「解压」继续。
 
 ## 功能概览
 
-| 步骤 | 说明 |
-|------|------|
-| **解压** | 常见压缩包格式改后缀、伪装扩展名、嵌套压缩包、隐写压缩包、分卷压缩等一键通杀，密码库多进程跑字典秒碰撞出密码，自动删除层层压缩套娃文件夹 |
-| **归档** | 识别RJ号匹配音声作品放入音声库，将未识别 RJ 号的作品移入资源库，或整理到指定工作目录 |
-| **过滤** | 按正则规则删除无 SE 版、MP3 冗余、宣传文件等 |
-| **重命名** | 根据 RJ 号从 DLsite 拉取元数据，按模板重命名文件夹，将文件夹封面改为作品封面 |
-| **转 FLAC** | 将 WAV 转为 FLAC 保持高音质同时减少磁盘占用 |
-| **写入元数据** | 写入标签与封面，便于本地播放器识别 |
+| 步骤 | 可以做什么 |
+| --- | --- |
+| **文件识别** | 根据文件内容判断格式，识别改过后缀的压缩包、分卷和部分内嵌压缩包，在任务行显示结果 |
+| **解压** | 尝试密码库中的候选密码，处理多层嵌套压缩包，可逐层移除只含一个子目录的外层文件夹，保留作品内部结构 |
+| **归档** | 根据 RJ 号整理作品，已识别的作品放入音声库，未识别的内容可分流到资源库 |
+| **过滤** | 按需过滤无 SE 版、宣传文件和重复的 MP3，可给预设追加关键词，也可自定义规则 |
+| **重命名** | 从 DLsite 获取作品信息，按模板命名文件夹，并可将文件夹图标换成作品封面 |
+| **转 FLAC** | 将 WAV 转成无损 FLAC，支持设置压缩等级和并行线程数 |
+| **字幕转换** | 在 LRC、SRT、WebVTT 之间转换，可单独进行简繁转换 |
+| **写入元数据** | 给 FLAC、MP3、WAV 写入作品信息和封面，可选内嵌同目录下的同名歌词 |
 
-所有功能都可以自选是否在流程中启用，也可单独使用任一功能
+### 怎么只运行想要的步骤？
 
-## 程序界面预览
-<img width="1456" height="1042" alt="image" src="https://github.com/user-attachments/assets/ab1230e5-ca8d-4fcc-85be-1913d8f053ca" />
+关闭 **自动后续** 时，只运行当前选择的步骤。开启后，从所选步骤开始，再按顺序执行 **设置 → 工作流** 中勾选的后续步骤。默认勾选前五步，转 FLAC、字幕转换和写入元数据需要按需开启。
 
-其他特性：
-- 解压时显示磁盘读写速度，实时监控任务进行情况
-- 拖放文件/文件夹到窗口即可加入任务队列
-- 逻辑删除（回收站）与套娃解压中间层清理
-- 多进程并行解压，可配置 7-Zip 内部线程数
-- 设置对话框 + `config.yaml` 双轨配置
+| 想做的事 | 操作 |
+| --- | --- |
+| 从压缩包一路整理到作品入库 | 保持默认工作流，开启「自动后续」，从「文件识别」启动 |
+| 先解压，检查后再归档 | 关闭「自动后续」，执行「解压」。检查产物后保留队列，选择「归档」再次启动 |
+| 只把 SRT 转为 LRC | 在「设置 → 音频」选择来源 SRT、目标 LRC，关闭「自动后续」，执行「字幕转换」 |
+| 给已有音频内嵌歌词 | 将同名字幕放在音频旁，开启内嵌歌词，关闭「自动后续」，执行「写入元数据」 |
 
----
+手动分步执行时，队列会记住上一步的实际输出。清空队列或手动搬走产物后，请重新添加文件。要整理整部作品，请拖入作品文件夹，单独添加一个文件不会连带处理整个父目录。
 
-## 系统要求
+## 从旧版迁移
 
-- **操作系统**：Windows 10 / 11（64 位）
-- **网络**：重命名、写入元数据步骤需访问 DLsite（可配置 HTTP 代理）
-- **磁盘**：建议将输出目录设在 SSD；大批量并行解压时注意磁盘负载
+在 **设置** 中点击 **导入旧版配置…**，选择旧程序目录，即可导入配置、密码库和刮削缓存。程序会先备份新版配置。导入后请重新确认路径、过滤规则和解压后删除选项。
 
+2.0 的默认配置目录为 `%LOCALAPPDATA%\ChitoseExtract-GPUI\Profile`。将这段路径粘贴到资源管理器地址栏即可打开。日常设置可以直接在界面完成，高级选项可编辑 `config.yaml`。
 
----
+## 常用设置
 
-## 从源码运行
+- **右键添加任务**　在「设置 → 路径」开启「用千岁解压打开」。Windows 11 可在「显示更多选项」中找到它。文件加入队列后仍需手动启动。
+- **密码库**　支持批量粘贴、编辑和排序。只用一次的密码可以直接填在任务行，清空备注即可撤销。密码首尾空格会保留。
+- **重命名模板**　拖动 RJ 号、作品名、社团名、声优、发售日等字段调整顺序，切换括号并预览结果。例如 `[RJ01990001] [示例社团] 作品名`。
+- **字幕与简繁转换**　格式转换和简繁转换可分别开启。简繁转换会处理音频已有的标题（Title），还可选择转换字幕正文、字幕和音频文件名。使用本地 OpenCC 词典时，日文汉字也可能被转换。
 
-### 环境
+![设置中的音频页面，可选择字幕来源、目标格式、繁简转换和歌词内嵌](assets/screenshots/audio.png)
 
-- Python **3.9+**（推荐 3.11 / 3.13）
-- 已安装 [7-Zip](https://www.7-zip.org/)（打包脚本会自动复制到 `7zip/`）
+## 文件保护与注意事项
 
-### 安装依赖
+- 建议开启「逻辑删除」，初次使用时保留原始压缩包。程序的回收站是设置中指定的文件夹，确认结果后再清理。
+- 部分解压失败时会保留源包。若有可抢救的文件，请检查带 `_partial` 后缀的目录，其中的内容不会自动归档或过滤。
+- MP3 去重会检查同版本、同名且非空的无损音轨。对应关系有歧义时会保留 MP3。
+- 已有同名 FLAC 时保留双方。转码后删除源音频前只检查音频头和文件状态，重要音轨建议另留备份。
+- 字幕格式转换会跳过已有同名目标。**简繁转换可能直接修改已有文件**，包括已经存在的目标字幕。批量处理前请先检查转换范围。
 
-程序**只使用项目自带的 `.venv`**，不会回退到系统上的其他 Python。
-请先在项目根目录创建并安装依赖：
+## 从源码构建
 
-```bash
+GitHub 的 Source code 压缩包只含源码。开发环境需要 Windows、Python 3.12（已验证）、Rust MSVC 工具链和 Visual Studio C++ x64 构建工具。
+
+在项目根目录准备以下工具。使用 7-Zip 25.01 时，构建脚本会通过 Git 拉取固定版本的上游源码并编译支持暂停的 `7z-pause.exe`，首次构建需要联网。
+
+```text
+ChitoseExtract/
+├─ 7zip/              7z.exe、7z.dll
+├─ flac/              flac.exe 及其依赖的 DLL
+├─ ffmpeg-minimal/    ffmpeg.exe（可选，用于浮点 WAV 等情况）
+├─ prototype-gpui/    Rust 界面、Python 引擎入口和打包脚本
+├─ scripts/           FFmpeg 和图标构建工具
+└─ tests/             Python 回归测试
+```
+
+在项目根目录打开 PowerShell，执行以下命令。
+
+```powershell
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
+.\build.bat
+.\launch.bat --check
+.\launch.bat
 ```
 
-> 为什么必须用自带环境：系统 Python 可能装齐了全部依赖却版本不同
-> （例如 `peewee` 3.18 与 `requirements-lock.txt` 要求的 4.2），
-> 这类差异不会在启动时报错，而是在运行中静默出错。
+构建产物位于 `prototype-gpui\dist\`。如需复制到其他电脑，请一起复制主程序和整个 `chitose-engine` 目录。已有工具环境可参考[自定义构建路径](prototype-gpui/README.md#windows-构建)。
 
-### 启动
+### 运行测试
 
-```bash
-.venv\Scripts\python.exe main.py
+Python 测试需要有效的 `config.yaml`。建议在独立源码副本中参照 [CI 配置](.github/workflows/tests.yml) 准备临时输出目录和回收站。创建 RAR 样本的用例需要 WinRAR 或 PATH 中的 `rar.exe`。
+
+```powershell
+.\.venv\Scripts\python.exe -W ignore::ResourceWarning -m unittest discover -s tests -q
+cargo test --release --locked --manifest-path prototype-gpui/Cargo.toml
 ```
 
-或使用无控制台启动脚本（同样只认 `.venv`）：
-
-```bash
-launch.bat
-```
-
-`.venv` 缺失或依赖不完整时，启动脚本会直接报错并提示修复命令，不再挑选其他解释器。
-启动失败时请查看同目录下的 `startup_error.log`。
-
----
-
-## 目录结构
-
-```
-源码/
-├── main.py              # 程序入口
-├── gui.py               # 图形界面
-├── task_runner.py       # 兼容入口与各处理步骤
-├── workflow_context.py  # 工作流服务与共享状态
-├── workflow_orchestrator.py # 流水线步骤编排
-├── queue_scanner.py     # 扫描队列、去重与分卷归组
-├── unzip_executor.py    # 解压轮次调度与失败隔离
-├── unzip_task_processor.py # 单任务解压决策与状态转换
-├── unzipper.py          # 解压核心逻辑
-├── config.yaml          # 主配置文件
-├── password.txt         # 解压密码库
-├── build.py             # PyInstaller 打包脚本
-├── build.bat            # 一键打包（Windows）
-├── dist/                # 打包输出目录
-│   └── ChitoseExtract.exe
-├── 7zip/                # 内置 7-Zip（开发与打包共用）
-├── flac/                # 内置 flac
-├── ffmpeg-minimal/      # 内置 minimal ffmpeg
-├── dlrenamer/           # DLsite 元数据重命名模块
-├── scraper/             # DLsite 刮削器
-├── volume/              # 分卷识别与解析
-└── tests/               # 自动化测试（297 项）
-```
-
----
-
-## 配置说明
-
-主配置文件为 exe 旁的 `config.yaml`。也可在程序内点击「设置」修改常用项，或「打开 config.yaml」编辑高级选项。
-
-### 必填路径
-
-```yaml
-path:
-  output: D:/音声库          # 解压输出目录（必填）
-  recycle: D:/回收站         # 逻辑删除回收站（必填）
-  resource: D:/资源库        # 未识别 RJ 的作品移入此处（可留空）
-```
-
-> **路径写法注意**：请使用正斜杠 `D:/文件夹/子目录`，或双反斜杠 `D:\\文件夹\\子目录`。
-> 不要在双引号内写单反斜杠（如 `"D:\测试"`），YAML 会将其解析为非法转义而报错。
-
-### 流水线步骤
-
-在 `workflow_steps` 或设置界面的「工作流」中勾选参与自动后续的步骤：
-
-```yaml
-workflow_steps:
-  unzip: true           # 解压
-  archive: true         # 归档
-  filter: true          # 过滤
-  rename: true          # 重命名
-  convert_audio: false  # 转 FLAC
-  tag_audio: false      # 写入元数据
-```
-
-`auto_next: true` 时，从侧栏选中的起始步骤起，会按顺序自动执行后续已勾选的步骤。
-
-### 解压密码
-
-密码单独存放在 `password.txt`，每行一个，与 `config.yaml` 分开管理，便于维护。
-
-### 重命名模板
-
-在 `renamer` 段配置 DLsite 刮削与命名模板，常用占位符：
-
-| 占位符 | 含义 |
-|--------|------|
-| `rjcode` | RJ 号 |
-| `work_name` | 作品名 |
-| `maker_name` | 社团名 |
-| `cv_list_str` | 声优列表 |
-| `release_date` | 发售日 |
-
-修改 `scraper_locale` 后，建议删除 `dlrenamer/cache.db` 以刷新元数据缓存。
-
-更详细的注释见 `config.yaml` 文件内说明。
-
-
----
-
-## 运行测试
-
-```bash
-.venv\Scripts\python.exe -W ignore::ResourceWarning -m unittest discover -s tests -q
-```
-
-当前测试套件共 **297** 项，覆盖分卷解析、扫描队列、解压调度、单任务状态转换、嵌套解压、密码处理、过滤规则、音频转换等核心逻辑。
-
----
+构建完成后，可运行 `.\.venv\Scripts\python.exe prototype-gpui/smoke_filter.py --gui`，用临时配置验证过滤流程和实际窗口。
 
 ## 常见问题
 
-### 配置文件解析失败
+**缺少分卷，补齐后怎么继续？**
 
-日志出现 `ScannerError: found unknown escape character` 时，通常是 `config.yaml` 中路径使用了非法转义。检查 `path` 段，将反斜杠改为正斜杠：
+将缺少的卷放回原组所在目录，保持分卷命名一致，再重试解压。不要只把其中一卷改成普通压缩包后缀。
 
-```yaml
-# 错误
-output: "D:\音声\目录"
+**为什么重命名或写入元数据很慢？**
 
-# 正确
-output: D:/音声/目录
-```
+先检查能否访问 DLsite，再确认刮削代理和读取超时设置。若作品没有识别出 RJ 号，可以双击任务行手动补填。
 
-### 配置缺少关键项
+**浮点 WAV 转 FLAC 失败怎么办？**
 
-`path.output` 与 `path.recycle` 为必填项。启动前请在设置中填写，或直接编辑 `config.yaml`。
+检查构建时是否包含 `ffmpeg-minimal\ffmpeg.exe`，或在配置中通过 `audio_convert.ffmpeg_fallback_path` 指定 FFmpeg 路径。
 
-### 重命名失败 / 元数据拉取慢
+**移动程序后右键菜单打不开了？**
 
-- 检查网络与 `renamer.scraper_http_proxy` 代理设置
-- 适当增大 `scraper_read_timeout`
-- 勿将 `scraper_sleep_interval` 设得过小，避免请求过快
-
-### 日志文件被占用
-
-多开实例时 `log.txt` 轮转可能报 `PermissionError`。建议只运行一个实例，或关闭占用日志的程序。
-
-### float WAV 转 FLAC 失败
-
-确认 `ffmpeg-minimal/ffmpeg.exe` 存在，或在 `audio_convert.ffmpeg_fallback_path` 中指定 ffmpeg 路径。
+在新位置运行千岁解压，到「设置 → 路径」关闭再开启右键菜单，即可更新程序路径。
 
 ---
 
-## 安全建议
+## 参考项目
 
-- 建议保持 `logical_deletion: true`，过滤与删除的文件先进入回收站
-- 建议 `del_after_unzip: false`，首次解压失败时不删除原始压缩包
-- 确认输出无误后，再手动清理 `recycle` 目录与原始压缩包
-
----
-
-## 版本信息
-
-- **程序名称**：ChitoseExtract
-- **当前版本**：v1.04
-- **平台**：Windows
-
----
-
-## 参考文献
 - [prekikoeru](https://github.com/Sakyoriii/prekikoeru)
 - [dlsite-doujin-renamer](https://github.com/yodhcn/dlsite-doujin-renamer)
 - [SteganographierGUI](https://github.com/cenglin123/SteganographierGUI)

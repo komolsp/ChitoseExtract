@@ -102,7 +102,7 @@ class TestArchiveStandalone(unittest.TestCase):
             self.assertTrue(task_runner._is_recoverable_generated_work_root(work_root))
 
     def test_archive_retry_recovers_shallow_root_after_post_filter(self):
-        work_root = os.path.join(self.download, '作品RJ01638016_pk')
+        work_root = os.path.join(self.download, '作品RJ01990002_pk')
         os.makedirs(work_root)
         with open(os.path.join(work_root, 'track.wav'), 'wb') as fh:
             fh.write(b'data')
@@ -128,8 +128,8 @@ class TestArchiveStandalone(unittest.TestCase):
         self.assertEqual(timeline.get_current_record().ops, 'archive')
 
     def test_cross_drive_library_move_skips_expected_rename_failure(self):
-        src = r'E:\作品RJ01638016_pk'
-        dest_dir = r'D:\奥术魔刃\同人音声'
+        src = r'E:\作品RJ01990002_pk'
+        dest_dir = r'D:\测试目录\测试音声'
         expected = os.path.join(dest_dir, os.path.basename(src))
 
         with patch.object(
@@ -141,7 +141,7 @@ class TestArchiveStandalone(unittest.TestCase):
         ), patch.object(
             task_runner.file_ops, 'safe_rename_path',
         ) as rename_path, patch.object(
-            task_runner.file_ops.shutil, 'move',
+            task_runner.file_ops, '_exclusive_move',
         ) as fallback_move:
             result = task_runner.file_ops.move_into_directory(src, dest_dir)
 
@@ -169,7 +169,7 @@ class TestArchiveStandalone(unittest.TestCase):
         with patch.object(
             task_runner.file_ops, 'is_cross_drive_path', return_value=True,
         ), patch.object(
-            task_runner.file_ops.shutil, 'move', side_effect=copy_then_fail_source_cleanup,
+            task_runner.file_ops, '_exclusive_move', side_effect=copy_then_fail_source_cleanup,
         ):
             result = task_runner.file_ops.move_into_directory(src, dest_dir)
 
@@ -190,7 +190,7 @@ class TestArchiveStandalone(unittest.TestCase):
         with patch.object(
             task_runner.file_ops, 'is_cross_drive_path', return_value=True,
         ), patch.object(
-            task_runner.file_ops.shutil, 'move',
+            task_runner.file_ops, '_exclusive_move',
             side_effect=PermissionError(13, 'Access denied', payload),
         ):
             result = task_runner.file_ops.move_into_directory(src, dest_dir)

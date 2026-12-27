@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import os
+import file_safety
+import shutil
+from tempfile import NamedTemporaryFile
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from dataclasses import dataclass
 from threading import Lock
 from typing import Callable
 
 import requests
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TXXX
+from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TXXX, USLT, SYLT
 from mutagen.mp3 import MP3
 from mutagen.wave import WAVE
 
 import file_ops
+import lyric_formats
+from workflow_pause import pause_checkpoint, process_files
 from scraper.work_metadata import WorkMetadata, CV_LIST_SEPARATOR
 
 
@@ -26,6 +31,9 @@ class TagConfig:
     force_retag: bool = False
     cv_max_count: int = 4
     max_workers: int = 4
+    embed_lyrics: bool = False
+    preserve_track_title: bool = False
+    converted_sidecars: frozenset[Path] = frozenset()
 
 
 def _clamp_workers(value: int | str | None, default: int = 4) -> int:
@@ -56,11 +64,16 @@ def resolve_rj_for_folder(folder: str) -> str | None:
 
 
 def find_taggable_files(root: str, extensions: tuple[str, ...]) -> list[str]:
-    if not root or not os.path.isdir(root):
+    if not root:
         return []
+    file_safety.require_plain(root)
     ext_set = {ext.lower() for ext in extensions}
+    if os.path.isfile(root):
+        return [root] if os.path.splitext(root)[1].lower() in ext_set else []
+    if not os.path.isdir(root):
+        return []
     files: list[str] = []
-    for dirpath, _, filenames in os.walk(root):
+    for dirpath, _, filenames in file_safety.walk(root):
         for filename in filenames:
             _, ext = os.path.splitext(filename)
             if ext.lower() in ext_set:
@@ -70,7 +83,7 @@ def find_taggable_files(root: str, extensions: tuple[str, ...]) -> list[str]:
 
 def find_audio_subdirs(root: str, extensions: tuple[str, ...]) -> list[str]:
     dirs: list[str] = []
-    for dirpath, _, filenames in os.walk(root):
+    for dirpath, _, filenames in file_safety.walk(root):
         for filename in filenames:
             _, ext = os.path.splitext(filename)
             if ext.lower() in {e.lower() for e in extensions}:
@@ -164,6 +177,9 @@ def _coerce_config(config: TagConfig | dict) -> TagConfig:
         force_retag=bool(config.get('force_retag', False)),
         cv_max_count=int(config.get('cv_max_count', 4)),
         max_workers=_clamp_workers(config.get('max_workers', 4)),
+        embed_lyrics=bool(config.get('embed_lyrics', False)),
+        preserve_track_title=bool(config.get('preserve_track_title', False)),
+        converted_sidecars=config.get('converted_sidecars', frozenset()),
     )
 
 
@@ -214,7 +230,7 @@ def _tag_text(value) -> list[str]:
 
 def _text_tag_matches(tags, key: str, expected: str) -> bool:
     actual = _tag_text(tags.get(key)) if tags is not None else []
-    return actual == ([expected] if expected else [])
+    return not expected or actual == [expected]
 
 
 def _flac_tags_match(audio, values: dict[str, str], cover_bytes: bytes | None) -> bool:
@@ -298,13 +314,136 @@ def save_cover_jpg(folder: str, cover_bytes: bytes) -> None:
         if os.path.isfile(os.path.join(folder, name)):
             return
     path = os.path.join(folder, 'cover.jpg')
-    with open(path, 'wb') as handle:
+    file_safety.require_plain(path)
+    with open(path, 'xb') as handle:
         handle.write(cover_bytes)
 
 
-def _apply_flac_tags(path: str, values: dict[str, str], cover_bytes: bytes | None) -> None:
+
+
+def _find_lyrics(path: str, index, log, converted_sidecars=frozenset()):
+    try:
+        matches = lyric_formats.matching_sidecars(Path(path), index)
+        if converted_sidecars:
+            matches.sort(key=lambda candidate: candidate not in converted_sidecars)
+    except OSError as error:
+        if log:
+            log(f'查找歌词失败："{path}"：{error}')
+        return None
+    for source in matches:
+        try:
+            return lyric_formats.read_cues(source, strict=True)
+        except (OSError, ValueError) as error:
+            if log:
+                log(f'读取歌词失败，已保留原有歌词："{source}"：{error}')
+            raise ValueError(f'歌词不完整：{source}：{error}') from error
+    return None
+
+
+def _write_lyrics(audio, cues, *, flac):
+    plain = '\n'.join(cue.text for cue in cues)
+    if flac:
+        fields = {
+            'lyrics': lyric_formats.render(cues, 'lrc', lrc_end_times=False).rstrip('\n'),
+            'unsyncedlyrics': plain,
+        }
+        changed = False
+        for key, value in fields.items():
+            if audio.get(key) != [value]:
+                audio[key] = value
+                changed = True
+        return changed
+    if audio.tags is None:
+        audio.add_tags()
+    frames = [
+        USLT(encoding=3, lang='und', desc='', text=plain),
+        SYLT(encoding=3, lang='und', format=2, type=1, desc='',
+             text=[(cue.text, cue.start) for cue in cues]),
+    ]
+    changed = False
+    for frame in frames:
+        existing = audio.tags.get(frame.HashKey)
+        if existing is None or existing.text != frame.text:
+            audio.tags.add(frame)
+            changed = True
+    return changed
+
+
+def _save_copy(audio, path, before):
+    """Mutagen writes only to a private copy. Reject concurrent edits before publishing."""
+    file_safety.require_plain(path)
+    path = Path(path)
+    with NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False) as handle:
+        tmp = Path(handle.name)
+    try:
+        shutil.copyfile(path, tmp)
+        audio.save(str(tmp))
+        # Reopen the new container before replacing the only original.
+        type(audio)(str(tmp))
+        file_safety.require_plain(path)
+        after = path.stat()
+        if (not os.path.samestat(before, after)
+                or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
+            raise OSError('写入标签期间文件发生变化，已保留原件')
+        file_safety.replace_preserving_metadata(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _embed_file_lyrics(path: str, cues) -> bool:
+    before = os.stat(path)
+    ext = Path(path).suffix.lower()
+    if ext == '.flac':
+        audio = FLAC(path)
+    elif ext == '.mp3':
+        audio = MP3(path, ID3=ID3)
+    elif ext in ('.wav', '.wave'):
+        audio = WAVE(path)
+    else:
+        raise ValueError('此音频格式不支持内嵌歌词')
+    changed = _write_lyrics(audio, cues, flac=ext == '.flac')
+    if changed:
+        _save_copy(audio, path, before)
+    return changed
+
+
+def embed_lyrics_in_task(root: str, config: TagConfig | dict, *, log=None) -> tuple[int, int]:
+    cfg = _coerce_config(config)
+    path = Path(root)
+    if path.is_file():
+        files = [root] if path.suffix.lower() in {ext.lower() for ext in cfg.extensions} else []
+    else:
+        files = find_taggable_files(root, cfg.extensions)
+    indexes = {}
+    ok = total = 0
+    for file in files:
+        pause_checkpoint()
+        parent = Path(file).parent
+        if parent not in indexes:
+            indexes[parent] = lyric_formats.sidecars_in(parent)
+        try:
+            cues = _find_lyrics(file, indexes[parent], log, cfg.converted_sidecars)
+        except ValueError:
+            total += 1
+            continue
+        if cues is None:
+            continue
+        total += 1
+        try:
+            if _embed_file_lyrics(file, cues) and log:
+                log(f'已内嵌歌词："{file}"')
+            ok += 1
+        except Exception as error:
+            if log:
+                log(f'写入歌词失败："{file}"：{error}')
+    return ok, total
+
+
+def _apply_flac_tags(path: str, values: dict[str, str], cover_bytes: bytes | None, *, lyrics=None) -> None:
+    before = os.stat(path)
     audio = FLAC(path)
-    audio.delete()
+    if lyrics is not None:
+        _write_lyrics(audio, lyrics, flac=True)
     audio['title'] = values['title']
     if values['album']:
         audio['album'] = values['album']
@@ -324,14 +463,14 @@ def _apply_flac_tags(path: str, values: dict[str, str], cover_bytes: bytes | Non
         audio['comment'] = values['rjcode']
     if values['tags']:
         audio['keywords'] = values['tags']
-    if cover_bytes:
+    if cover_bytes and not any(p.data == cover_bytes for p in audio.pictures):
         picture = Picture()
         picture.type = 3
         picture.mime = _guess_mime(cover_bytes)
         picture.desc = 'Cover'
         picture.data = cover_bytes
         audio.add_picture(picture)
-    audio.save()
+    _save_copy(audio, path, before)
 
 
 def _populate_id3_tags(tags: ID3, values: dict[str, str], cover_bytes: bytes | None) -> None:
@@ -350,41 +489,43 @@ def _populate_id3_tags(tags: ID3, values: dict[str, str], cover_bytes: bytes | N
         tags.add(TXXX(encoding=3, desc='Series', text=values['series']))
     if values['rjcode']:
         tags.add(TXXX(encoding=3, desc='RJcode', text=values['rjcode']))
-    if cover_bytes:
+    if cover_bytes and not any(getattr(p, 'data', None) == cover_bytes for p in tags.getall('APIC')):
+        descriptions = {p.desc for p in tags.getall('APIC')}
+        desc = 'Cover'
+        while desc in descriptions:
+            desc += ' (1)'
         tags.add(
             APIC(
                 encoding=3,
                 mime=_guess_mime(cover_bytes),
                 type=3,
-                desc='Cover',
+                desc=desc,
                 data=cover_bytes,
             )
         )
 
 
-def _apply_mp3_tags(path: str, values: dict[str, str], cover_bytes: bytes | None) -> None:
+def _update_id3_tags(audio, path, before, values, cover_bytes, lyrics):
+    if audio.tags is None:
+        audio.add_tags()
+    _populate_id3_tags(audio.tags, values, cover_bytes)
+    if lyrics is not None:
+        _write_lyrics(audio, lyrics, flac=False)
+    _save_copy(audio, path, before)
+
+
+def _apply_mp3_tags(path: str, values: dict[str, str], cover_bytes: bytes | None, *, lyrics=None) -> None:
+    before = os.stat(path)
     try:
         audio = MP3(path, ID3=ID3)
     except Exception:
         audio = MP3(path)
-    if audio.tags is None:
-        audio.add_tags()
-    else:
-        audio.tags.clear()
-
-    _populate_id3_tags(audio.tags, values, cover_bytes)
-    audio.save()
+    _update_id3_tags(audio, path, before, values, cover_bytes, lyrics)
 
 
-def _apply_wav_tags(path: str, values: dict[str, str], cover_bytes: bytes | None) -> None:
-    audio = WAVE(path)
-    if audio.tags is None:
-        audio.add_tags()
-    else:
-        audio.tags.clear()
-
-    _populate_id3_tags(audio.tags, values, cover_bytes)
-    audio.save()
+def _apply_wav_tags(path: str, values: dict[str, str], cover_bytes: bytes | None, *, lyrics=None) -> None:
+    before = os.stat(path)
+    _update_id3_tags(WAVE(path), path, before, values, cover_bytes, lyrics)
 
 
 def _tag_file_status(
@@ -394,6 +535,7 @@ def _tag_file_status(
         *,
         cover_bytes: bytes | None = None,
         log: Callable[[str], None] | None = None,
+        lyric_index=None,
 ) -> str:
     """写入标签，返回 TAG_WRITTEN / TAG_SKIPPED / TAG_FAILED。"""
     cfg = _coerce_config(config)
@@ -406,27 +548,52 @@ def _tag_file_status(
         return TAG_FAILED
 
     track_title = os.path.splitext(os.path.basename(path))[0]
+    if cfg.preserve_track_title:
+        try:
+            tags = FLAC(path) if ext == '.flac' else MP3(path) if ext == '.mp3' else WAVE(path)
+            titles = _tag_text(tags.get('title' if ext == '.flac' else 'TIT2'))
+            if titles:
+                track_title = titles[0]
+        except Exception as error:
+            if log:
+                log(f'读取音频标题失败：{path}：{error}')
+            return TAG_FAILED
     values = build_tag_values(metadata, track_title, cfg)
     cover = cover_bytes if cfg.embed_cover else None
+    try:
+        lyrics = _find_lyrics(path, lyric_index, log, cfg.converted_sidecars) if cfg.embed_lyrics else None
+    except ValueError:
+        return TAG_FAILED
 
     # force_retag=False 时，已有标签只有在本程序负责的字段均正确时才跳过；
     # 缺失或错误的标签仍需重写，不能仅凭“存在标签”就保留错误内容。
     if not cfg.force_retag and _has_existing_tags(path, ext):
         if _existing_tags_are_correct(path, ext, values, cover):
+            if lyrics is not None:
+                try:
+                    if _embed_file_lyrics(path, lyrics):
+                        if log:
+                            log(f'已内嵌歌词："{path}"')
+                        return TAG_WRITTEN
+                except Exception as error:
+                    if log:
+                        log(f'写入歌词失败："{path}"：{error}')
+                    return TAG_FAILED
             if log:
                 log(f'已有标签且内容正确，已跳过写入："{os.path.normpath(path)}"')
             return TAG_SKIPPED
         if log:
             log(f'已有标签但内容不正确，将重新写入："{os.path.normpath(path)}"')
 
+    options = {'lyrics': lyrics} if lyrics is not None else {}
     try:
         if ext == '.flac':
-            _apply_flac_tags(path, values, cover)
+            _apply_flac_tags(path, values, cover, **options)
         elif ext in ('.mp3', '.wav', '.wave'):
             if ext in ('.wav', '.wave'):
-                _apply_wav_tags(path, values, cover)
+                _apply_wav_tags(path, values, cover, **options)
             else:
-                _apply_mp3_tags(path, values, cover)
+                _apply_mp3_tags(path, values, cover, **options)
         else:
             return TAG_FAILED
     except Exception as err:
@@ -466,7 +633,7 @@ def tag_work_folder(
 ) -> tuple[int, int]:
     cfg = _coerce_config(config)
 
-    if cfg.save_cover_jpg and cover_bytes:
+    if cfg.save_cover_jpg and cover_bytes and os.path.isdir(root):
         for folder in find_audio_subdirs(root, cfg.extensions):
             save_cover_jpg(folder, cover_bytes)
 
@@ -480,9 +647,15 @@ def tag_work_folder(
     ok = 0
     skipped = 0
 
+    indexes = {}
+    if cfg.embed_lyrics:
+        for parent in {Path(path).parent for path in files}:
+            indexes[parent] = lyric_formats.sidecars_in(parent)
+
     def _tag_one(path: str) -> str:
         return _tag_file_status(
             path, metadata, cfg, cover_bytes=cover_bytes, log=safe_log,
+            lyric_index=indexes.get(Path(path).parent),
         )
 
     def _tally(status: str) -> None:
@@ -494,20 +667,10 @@ def tag_work_folder(
         elif status == TAG_SKIPPED:
             skipped += 1
 
-    if workers <= 1:
-        for path in files:
-            _tally(_tag_one(path))
-    else:
-        if log:
-            log(f'并行写入元数据：{len(files)} 个文件，{workers} 线程')
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_tag_one, path) for path in files]
-            for future in as_completed(futures):
-                try:
-                    _tally(future.result())
-                except Exception as err:
-                    if safe_log:
-                        safe_log(f'写入元数据线程异常：{err}')
+    if workers > 1 and log:
+        log(f'并行写入元数据：{len(files)} 个文件，{workers} 线程')
+    for status in process_files(files, workers, _tag_one, safe_log, '写入元数据'):
+        _tally(status)
 
     if skipped and safe_log:
         safe_log(

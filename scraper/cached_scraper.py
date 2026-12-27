@@ -19,8 +19,8 @@ class CachedScraper(Scraper):
             metadata: WorkMetadata = json.loads(metadata_cache.metadata)
             if not metadata_needs_locale_refresh(metadata, scraper_locale=self.locale.name):
                 return metadata
-            metadata_cache.delete_instance()
 
         metadata = super().scrape_metadata(rjcode)
-        WorkMetadataCache.create(rjcode=rjcode, metadata=json.dumps(metadata, indent=2, ensure_ascii=False))
+        # 新数据成功返回后再替换，避免刷新失败时丢失旧缓存。
+        WorkMetadataCache.replace(rjcode=rjcode, metadata=json.dumps(metadata, indent=2, ensure_ascii=False)).execute()
         return metadata

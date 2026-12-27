@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# 在 MSYS2 MINGW64 / UCRT64 终端执行（先 cd 到项目「源码」目录）：
-#   cd /e/tool/ChitoseExtract\ v1.0/源码
+# 在 MSYS2 MINGW64 / UCRT64 终端的项目根目录执行：
 #   bash scripts/build_minimal_ffmpeg.sh
-#
-# 也可用绝对路径（任意当前目录均可）：
-#   bash /e/tool/ChitoseExtract\ v1.0/源码/scripts/build_minimal_ffmpeg.sh
 #
 # 依赖示例（MINGW64）：
 #   pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm mingw-w64-x86_64-yasm \

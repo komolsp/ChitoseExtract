@@ -6,7 +6,7 @@ from unittest import mock
 import config
 import filter as filter_module
 import task_runner
-from timeline import Archive, Record, Timeline
+from timeline import Archive, Timeline
 from zip import Zip
 
 

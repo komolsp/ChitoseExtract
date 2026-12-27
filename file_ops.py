@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import difflib
 import os
+import file_safety
 import re
 import shutil
 import stat
 import sys
+import tempfile
 import zlib
 from dataclasses import dataclass
 
@@ -18,7 +20,7 @@ from volume import parse as volume_parse
 from volume import resolve_volume_archives
 from volume.resolver import VolumeResolver
 
-logger = pk_logger.Pk_logger('file_ops_logger', 'log.txt').add_log_handler().get_logger()
+logger = pk_logger.Pk_logger('file_ops_logger', 'log.txt').get_logger()
 
 # 套娃文件夹拍平后，空外壳的处置回调（由 task_runner 注入，移入内置回收站）。
 _discard_dir_path_hook = None
@@ -827,10 +829,13 @@ def zip_smallest_probe_member(file_path: str, candidates: list[str]) -> str | No
     except (OSError, zipfile.BadZipFile, RuntimeError, KeyError):
         return None
 
+    by_name = {}
+    for name, info in entries:
+        by_name.setdefault(name, []).append(info)
     matched = []
     for index, candidate in enumerate(candidates):
         normalized = candidate.replace('\\', '/')
-        infos = [info for name, info in entries if name == normalized]
+        infos = by_name.get(normalized)
         if not infos and '?' in normalized:
             # get_namelist 会把空格、下划线等字符替换为 7-Zip 的单字符
             # 通配符；按相同语义匹配 ZIP 中的原始成员名。
@@ -1119,7 +1124,7 @@ def count_audio_files_in_directory(root: str, max_depth: int = _RJ_SCAN_MAX_DEPT
         return 0
     root = os.path.normpath(root)
     count = 0
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in file_safety.walk(root):
         rel = os.path.relpath(dirpath, root)
         depth = 0 if rel == '.' else rel.count(os.sep) + 1
         if depth > max_depth:
@@ -1284,7 +1289,7 @@ def find_rj_candidates_in_directory(
     root = os.path.normpath(root)
     scores: dict[str, tuple[int, str]] = {}
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in file_safety.walk(root):
         rel = os.path.relpath(dirpath, root)
         depth = 0 if rel == '.' else rel.count(os.sep) + 1
         if depth > max_depth:
@@ -1582,7 +1587,7 @@ def _recover_completed_directory_move(src: str, dest: str, err: Exception) -> bo
         raise walk_err
 
     try:
-        for root, dirs, files in os.walk(src, onerror=_raise_walk_error):
+        for root, dirs, files in file_safety.walk(src, onerror=_raise_walk_error, reject_links=True):
             if files:
                 return False
             for name in dirs:
@@ -1595,12 +1600,15 @@ def _recover_completed_directory_move(src: str, dest: str, err: Exception) -> bo
     except OSError:
         return False
 
-    # shutil.move 跨盘时先完整 copytree，再 rmtree。源中只剩普通空目录，
+    # 仅移除已经复制完毕的空目录，避免清理期间新增的文件被删除。
     # 说明数据已全部进入目标；常见失败原因是文件夹的 ReadOnly 属性。
     clear_shell_folder_attributes(src)
     try:
-        shutil.rmtree(src)
+        for folder, _, _ in file_safety.walk(src, topdown=False, reject_links=True):
+            os.rmdir(folder)
     except OSError as cleanup_err:
+        if any(files for _, _, files in file_safety.walk(src, onerror=_raise_walk_error, reject_links=True)):
+            return False
         logger.warning(
             '目标复制已完成，源仅剩空目录但清理失败，按移动成功处理 '
             '[{}] -> [{}]: {}'.format(src, dest, cleanup_err)
@@ -1613,10 +1621,85 @@ def _recover_completed_directory_move(src: str, dest: str, err: Exception) -> bo
     return True
 
 
+def _published_identity(path):
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f'产物不是普通文件：{path}')
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+class SourceCleanupPending(OSError):
+    """The complete copy is at target. Never retry the entire move blindly."""
+    def __init__(self, source, target):
+        self.source = source
+        self.target = target
+        super().__init__(f'目标已复制，源目录清理未完成：{source} -> {target}')
+
+
+def _exclusive_move(src, dest):
+    import ctypes
+    from pathlib import Path
+    file_safety.require_plain(dest)
+    if os.path.lexists(dest):
+        raise FileExistsError(dest)
+    if os.name != 'nt' or not is_cross_drive_path(src, dest):
+        os.rename(src, dest)
+        return
+
+    copied = []
+    directory = os.path.isdir(src)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+
+    def exclusive_copy(source, target):
+        copy = kernel.CopyFileW
+        file_safety.require_plain(source)
+        file_safety.require_plain(target)
+        before = _published_identity(Path(source))
+        if not copy(ctypes.c_wchar_p(os.fspath(source)), ctypes.c_wchar_p(os.fspath(target)), 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if before != _published_identity(Path(source)) or before[2] != os.stat(target).st_size:
+            raise OSError('移动期间文件发生变化，已保留源文件')
+        relative = Path(target).relative_to(staging) if directory else None
+        copied.append((Path(source), before, relative, _published_identity(Path(target))))
+        return target
+
+    if directory:
+        # Keep a partially copied folder out of the library, including on ENOSPC.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(dest)),
+                                         prefix='.chitose-copy-') as scratch:
+            staging = Path(scratch, 'work')
+            shutil.copytree(src, staging, copy_function=exclusive_copy)
+            os.rename(staging, dest)
+    else:
+        exclusive_copy(src, dest)
+
+    try:
+        if directory and not file_safety.can_delete_all(item[0] for item in copied):
+            raise PermissionError('源文件被占用，保留源目录')
+        for source, before, relative, after in copied:
+            target = Path(dest, relative) if directory else Path(dest)
+            file_safety.require_plain(source)
+            file_safety.require_plain(target)
+            if before != _published_identity(source) or after != _published_identity(target):
+                raise OSError('移动期间文件发生变化，已停止清理')
+            source.unlink()
+        if directory:
+            for folder, _, _ in file_safety.walk(src, topdown=False, reject_links=True):
+                os.rmdir(folder)
+    except OSError as err:
+        raise SourceCleanupPending(src, dest) from err
+
+
 def move_path(src: str, dest: str) -> str:
     """移动到尚不存在的目标；修复跨盘复制完成后的只读目录清理误报。"""
+    file_safety.require_plain(src)
+    file_safety.require_plain(dest)
+    if os.path.lexists(dest):
+        raise FileExistsError(dest)
     try:
-        shutil.move(src, dest)
+        _exclusive_move(src, dest)
+    except SourceCleanupPending:
+        raise
     except Exception as err:
         if _recover_completed_directory_move(src, dest, err):
             return dest
@@ -1628,6 +1711,7 @@ def move_into_directory(src: str, dest_dir: str) -> str | None:
     """将文件或文件夹移入目标目录；重名时自动追加 (1)。"""
     if not src or not dest_dir or not path_exists(src):
         return None
+    file_safety.require_plain(dest_dir)
     mk_if_not_exit(dest_dir)
     if not is_dir_path(dest_dir):
         return None
@@ -1647,10 +1731,11 @@ def move_into_directory(src: str, dest_dir: str) -> str | None:
     # 避免把正常降级记录成“重命名失败”警告。
     if not is_cross_drive_path(src, dest) and safe_rename_path(src, dest):
         return dest
-    # 同盘 rename/MoveFile 无法跨盘移动（资源库常在另一分区），
-    # 回退到 shutil.move 走“复制+删除”，实现跨盘搬运。
+    # 跨盘先在目标分区完成复制，再发布目录、清理源文件。
     try:
         return move_path(src, dest)
+    except SourceCleanupPending:
+        raise
     except Exception as err:
         logger.error('跨盘移动失败 [{}] -> [{}]: {}'.format(src, dest, err))
     return None
@@ -1681,7 +1766,7 @@ def is_reparse_point(path: str) -> bool:
     """是否为 junction / 符号链接等重解析点。
 
     手写递归遍历（_walk_dirpaths_bottom_up）用 is_dir_path 判断子目录，会把
-    junction 当作普通目录进入；os.walk(followlinks=False) 则会跳过它们。二者
+    junction 当作普通目录进入；file_safety.walk(followlinks=False) 则会跳过它们。二者
     语义必须对齐，否则删除/改名会作用到链接目标里的真实目录。
     """
     if sys.platform == 'win32':
@@ -1785,7 +1870,17 @@ def _purge_junk_metadata_dirs(root: str):
             if is_dir_path(child) and _is_junk_metadata_dir(child):
                 logger.info('移除 macOS 元数据文件夹：[{}]'.format(os.path.normpath(child)))
                 clear_shell_folder_attributes(child)
-                _remove_dir_path(child)
+                # Retain real files, including non-AppleDouble data with a ._ prefix.
+                for folder, _, files in file_safety.walk(child, topdown=False, reject_links=True):
+                    for filename in files:
+                        if filename.startswith('._'):
+                            item = os.path.join(folder, filename)
+                            with open(item, 'rb') as stream:
+                                header = stream.read(8)
+                            if header == bytes.fromhex('0005160700020000'):
+                                _remove_dir_path(item)
+                    if _list_dir_names_strict(folder) == []:
+                        os.rmdir(folder)
 
 
 def is_wrapper_dir(dir_path: str) -> bool:
@@ -1843,7 +1938,7 @@ def _hoist_wrapper_dir(wrapper: str, parent: str):
                 _hoist_wrapper_dir(src, parent)
                 clear_shell_folder_attributes(src)
                 if is_dir_path(src):
-                    _remove_dir_path(src)
+                    os.rmdir(src)
                 continue
         while path_exists(dest):
             dest += '(1)'
@@ -1856,10 +1951,11 @@ def _hoist_wrapper_dir(wrapper: str, parent: str):
                 # pywintypes.error 不是 OSError（MRO 只到 Exception），
                 # 用 except OSError 会让回退分支永不执行、异常直接冒泡出拍平流程。
                 pass
-        shutil.move(src, dest)
+        os.rename(src, dest)
     clear_shell_folder_attributes(wrapper)
     if is_dir_path(wrapper):
-        _remove_dir_path(wrapper)
+        if _list_dir_names_strict(wrapper) == []:
+            _remove_dir_path(wrapper)
 
 
 def _walk_dirpaths_bottom_up(root: str) -> list[tuple[str, list[str]]]:
@@ -1871,7 +1967,7 @@ def _walk_dirpaths_bottom_up(root: str) -> list[tuple[str, list[str]]]:
         subdirs = []
         for name in names:
             child = join_dir(dirpath, name)
-            # 不进入 junction / 符号链接等重解析点：os.walk(followlinks=False) 会
+            # 不进入 junction / 符号链接等重解析点：file_safety.walk(followlinks=False) 会
             # 跳过它们，这里也必须跳过，否则删除/改名会作用到链接目标里的真实目录。
             if is_dir_path(child) and not is_reparse_point(child):
                 subdirs.append(name)
@@ -1904,6 +2000,66 @@ def normalize_trailing_space_dirnames(root: str):
                 logger.info('规范化文件夹名：[{}] -> [{}]'.format(name, os.path.basename(dest)))
             else:
                 logger.warning('规范化文件夹名失败：[{}]'.format(src))
+
+
+def paired_track_moves(folder, names, parent, *, suffix=' ({})'):
+    """Plan a common collision suffix for each audio + subtitle set in one folder."""
+    from pathlib import Path
+    import lyric_formats as lyrics
+
+    def track_stem(name):
+        path = Path(name)
+        if lyrics.format_of(path):
+            return lyrics._track_stem(path).name
+        if path.suffix.lower() in lyrics._AUDIO_SUFFIXES:
+            return path.stem
+        return None
+
+    tracks = {}
+    for name in names:
+        stem = track_stem(name)
+        if stem and not os.path.isdir(os.path.join(folder, name)):
+            tracks.setdefault(stem.casefold(), []).append((name, len(stem)))
+    if not tracks:
+        return {}
+
+    # A different extension can still bind to the same audio after the move.
+    occupied = {stem.casefold() for name in os.listdir(parent)
+                if (stem := track_stem(name))}
+    reserved = occupied | tracks.keys()
+    groups = {}
+    for key, entries in tracks.items():
+        if key not in occupied and len(entries) == 1:
+            continue
+        index = 0
+        while True:
+            tail = suffix.format(index) if index else ''
+            targets = [n[:length] + tail + n[length:] for n, length in entries]
+            if (key + tail.casefold() not in (reserved if index else occupied)
+                    and not any(os.path.lexists(os.path.join(parent, n)) for n in targets)):
+                break
+            index += 1
+        reserved.add(key + tail.casefold())
+        moves = [(os.path.join(folder, entry[0]), os.path.join(parent, name))
+                 for entry, name in zip(entries, targets)]
+        for name, _ in entries:
+            groups[name] = moves
+    return groups
+
+
+def move_track_group(moves):
+    """Keep paired names together if one of the files is locked."""
+    moved = []
+    try:
+        for src, dest in moves:
+            if not safe_rename_path(src, dest):
+                raise OSError(f'上移音轨或字幕失败：{src}')
+            moved.append((src, dest))
+    except OSError:
+        for src, dest in reversed(moved):
+            if not safe_rename_path(dest, src):
+                logger.error('上移回滚未完成，文件保留在 %s', dest)
+        raise
 
 
 def flatten_wrapper_dirs(work_root: str) -> str:
@@ -1964,7 +2120,7 @@ def clear_shell_folder_attributes(path: str):
                     pass
 
             if is_dir_path(path):
-                for root, dirs, files in os.walk(path):
+                for root, dirs, files in file_safety.walk(path):
                     for entry in files + dirs:
                         _clear_one(join_dir(root, entry))
             _clear_one(path)
@@ -1974,7 +2130,7 @@ def clear_shell_folder_attributes(path: str):
     except OSError:
         pass
     if os.path.isdir(path):
-        for root, _, files in os.walk(path):
+        for root, _, files in file_safety.walk(path):
             for name in files:
                 try:
                     os.chmod(os.path.join(root, name), stat.S_IWRITE | stat.S_IREAD)

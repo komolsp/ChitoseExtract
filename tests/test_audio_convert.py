@@ -64,7 +64,9 @@ class AudioConvertTests(unittest.TestCase):
             with mock.patch.object(
                 audio_convert, '_convert_with_flac', side_effect=fake_convert,
             ), mock.patch.object(
-                audio_convert.os, 'replace', side_effect=OSError('commit failed'),
+                audio_convert.subprocess, 'run', return_value=mock.Mock(returncode=0),
+            ), mock.patch.object(
+                audio_convert, '_publish_flac', side_effect=OSError('commit failed'),
             ):
                 with self.assertRaises(OSError):
                     audio_convert.convert_to_flac(

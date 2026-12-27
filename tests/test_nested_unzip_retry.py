@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 import archive_registry
@@ -415,7 +416,6 @@ class NestedUnzipRetryTests(unittest.TestCase):
 
     def test_discovered_inner_rescanned_at_nested_depth(self):
         """已发现但未解压的内层，套娃扫描时应重新入队。"""
-        import file_ops
         from unzip_process_pool import ProcessResourceManager
         from unzipper import Unzipper
 
@@ -519,8 +519,8 @@ class NestedUnzipRetryTests(unittest.TestCase):
             os.makedirs(work_root)
             with open(outer_path, 'wb') as fh:
                 fh.write(b'7z')
-            with open(inner_path, 'wb') as fh:
-                fh.write(b'pk')
+            with zipfile.ZipFile(inner_path, 'w') as fixture:
+                fixture.writestr('track.txt', b'fixture')
             archive_registry.mark_unzipped(outer_path)
             archive_registry.note_discovered(inner_path)
             outer = Zip(outer_path, [], False)
@@ -539,7 +539,7 @@ class NestedUnzipRetryTests(unittest.TestCase):
                 os.path.normcase(inner_path),
             )
 
-    def test_timeline_input_label_shows_nested_target(self):
+    def test_gpui_row_preserves_outer_source_and_nested_failure_detail(self):
         with tempfile.TemporaryDirectory() as tmp:
             outer_path = os.path.join(tmp, 'album.7z')
             work_root = os.path.join(tmp, 'album')
@@ -550,9 +550,12 @@ class NestedUnzipRetryTests(unittest.TestCase):
             timeline = Timeline(Archive(outer_path), 'find_zip', outer)
             timeline.add_record(Record(inner, 'unzip_failed', inner))
             task_runner._register_work_root(work_root)
-            label = task_runner._timeline_input_label(timeline)
-            self.assertIn('album.7z', label)
-            self.assertIn('inner.zip', label)
+            from workflow_status import row_status
+            state, detail, failed = row_status(task_runner, [timeline])
+            self.assertTrue(failed)
+            self.assertEqual(state, '解压失败')
+            self.assertEqual(timeline.records[0].input_file.path, outer_path)
+            self.assertEqual(detail, inner_path)
 
     def test_outer_archive_not_classified_as_nested(self):
         """album.7z 与 album_pk/ 并列时，外层不得被误判为内层。"""
@@ -817,7 +820,8 @@ class NestedUnzipRetryTests(unittest.TestCase):
             head.volumes = vols
             tail = Zip(vols[2], [], False)
             tail.volumes = [vols[2]]
-            filtered = task_runner._filter_volume_sibling_unresolved([head], [tail])
+            from queue_scanner import filter_volume_sibling_unresolved
+            filtered = filter_volume_sibling_unresolved([head], [tail])
             self.assertEqual(filtered, [])
 
     def test_dismiss_volume_sibling_failures_after_head_success(self):

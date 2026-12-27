@@ -3,7 +3,13 @@
 import re
 import unittest
 
-from filter_rules import DEFAULT_FILTER_RULES, build_filter_keywords, resolve_filter_rules
+from filter_rules import (
+    DEFAULT_FILTER_RULES,
+    build_filter_keywords,
+    compile_user_filter_patterns,
+    normalize_filter_extensions,
+    resolve_filter_rules,
+)
 
 
 def _matches_any(path: str, keywords: list[str]) -> bool:
@@ -89,6 +95,36 @@ class TestMp3LosslessGuard(unittest.TestCase):
 
         self.assertTrue(Filter._scope_has_lossless(['02_wav', '01.flac', 'cover.jpg']))
         self.assertFalse(Filter._scope_has_lossless(['01_mp3', '01.mp3', 'cover.jpg']))
+
+
+class TestUserFilterRules(unittest.TestCase):
+    def test_added_keywords_are_literal_and_follow_the_builtin_switch(self):
+        from filter import Filter
+
+        added = normalize_filter_extensions({'full': ['[Bonus]', '[bonus]']}, [])
+        self.assertEqual(added['appended_keywords'], {'full': ['[Bonus]']})
+        entries = ['01.wav', '[bONus]/01.wav', 'unrelated.wav', '01_FULL.wav']
+        matcher = Filter(['FULL'], False, _NullLogger(),
+                         user_patterns=compile_user_filter_patterns({'full': True}, added))
+        self.assertEqual(matcher.pre_filter(entries), ['01.wav', 'unrelated.wav'])
+        matcher = Filter([], False, _NullLogger(),
+                         user_patterns=compile_user_filter_patterns({'full': False}, added))
+        self.assertIsNone(matcher.pre_filter(entries))
+
+    def test_custom_suffix_does_not_match_a_parent_folder(self):
+        from filter import Filter
+
+        extensions = normalize_filter_extensions({}, [
+            {'name': 'Artwork', 'kind': 'suffix', 'terms': ['psd', '.PSD'], 'enabled': True},
+            {'name': 'Drafts', 'kind': 'keyword', 'terms': ['draft', 'sample'], 'enabled': True},
+            {'name': 'Disabled', 'kind': 'keyword', 'terms': ['keep'], 'enabled': False},
+        ])
+        self.assertEqual(extensions['custom_rules'][0]['terms'], ['.psd'])
+        matcher = Filter([], True, _NullLogger(), user_patterns=compile_user_filter_patterns({}, extensions))
+        self.assertIsNone(matcher._matches_directory(r'work\art.PSD', 'work'))
+        self.assertIsNotNone(matcher._matches_directory(r'work\draft', 'work'))
+        entries = ['art.PSD', 'art.psd/keep.wav', 'draft/1.wav', 'sample.txt', 'keep.wav', 'fake.psd.bak']
+        self.assertEqual(matcher.pre_filter(entries), ['art.psd/keep.wav', 'keep.wav', 'fake.psd.bak'])
 
 
 class _NullLogger:

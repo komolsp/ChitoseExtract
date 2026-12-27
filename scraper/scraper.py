@@ -99,12 +99,30 @@ class Scraper(object):
 
         scanned_workno = workno.upper()
         seed_info = fetch_product_info(scanned_workno)
-        localized_workno = resolve_edition_workno_for_locale(seed_info, self.__locale.name)
         product_info = seed_info
-        if localized_workno and localized_workno != normalize_workno(seed_info.get('workno')):
-            localized_info = try_fetch_product_info(localized_workno)
-            if localized_info is not None:
-                product_info = localized_info
+        editions = None
+        source_locale = None
+        if self.__locale == Locale.zh_cn:
+            # 复用已验证的版本映射，兼容仅在原作或翻译链中列出的版本。
+            original = normalize_workno((seed_info.get('translation_info') or {}).get('original_workno'))
+            editions = collect_rjcodes_by_locale(
+                seed_info, try_fetch_product_info(original) if original else None,
+                try_fetch_product_info, scraper_locale=self.__locale.name,
+            )
+            source_locale = 'unknown'
+            for candidate in ('zh_cn', 'zh_tw', 'ja_jp'):
+                code = editions.get(candidate)
+                info = try_fetch_product_info(code) if code else None
+                if info and str(info.get('work_name') or '').strip():
+                    product_info = info
+                    source_locale = candidate
+                    break
+        else:
+            localized_workno = resolve_edition_workno_for_locale(seed_info, self.__locale.name)
+            if localized_workno and localized_workno != normalize_workno(seed_info.get('workno')):
+                localized_info = try_fetch_product_info(localized_workno)
+                if localized_info is not None:
+                    product_info = localized_info
 
         translation_info = product_info.get('translation_info', None)
         original_workno = translation_info.get('original_workno', None) if translation_info else None
@@ -130,13 +148,15 @@ class Scraper(object):
             'tags': [],
             'cvs': [],
             'cover_url': 'https:' + product_info['image_main']['url'],
-            'rjcodes_by_locale': collect_rjcodes_by_locale(
+            'rjcodes_by_locale': editions if editions is not None else collect_rjcodes_by_locale(
                 seed_info,
                 original_product_info,
                 try_fetch_product_info,
                 scraper_locale=self.__locale.name,
             ),
         }
+        if source_locale is not None:
+            metadata['metadata_source_locale'] = source_locale
 
         # tags
         for genre in product_info['genres']:
@@ -155,7 +175,7 @@ class Scraper(object):
             metadata['age_category'] = 'R18'
 
         return metadata
-    
+
     def urlretrieve(self, url: str,
                     filename: Union[os.PathLike, str]) -> tuple[str, dict[str, str]]:
         """"

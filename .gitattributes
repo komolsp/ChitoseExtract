@@ -7,3 +7,6 @@
 # Git 对 UTF-16 文件执行文本换行转换时破坏双字节编码。
 *.ps1 text eol=crlf
 *.vbs text eol=crlf
+
+*.sh text eol=lf
+*.patch text eol=lf

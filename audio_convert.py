@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import os
+import file_safety
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter
+from workflow_pause import process_files
 from threading import Lock
 from typing import Callable
 
@@ -129,11 +131,16 @@ def _subprocess_detail(result: subprocess.CompletedProcess[str]) -> str:
 
 
 def find_convertible_files(root: str, extensions: tuple[str, ...]) -> list[str]:
-    if not root or not os.path.isdir(root):
+    if not root:
         return []
+    file_safety.require_plain(root)
     ext_set = {ext.lower() for ext in extensions}
+    if os.path.isfile(root):
+        return [root] if os.path.splitext(root)[1].lower() in ext_set else []
+    if not os.path.isdir(root):
+        return []
     files: list[str] = []
-    for dirpath, _, filenames in os.walk(root):
+    for dirpath, _, filenames in file_safety.walk(root):
         for filename in filenames:
             _, ext = os.path.splitext(filename)
             if ext.lower() in ext_set:
@@ -217,6 +224,119 @@ def _convert_with_flac(
     return True
 
 
+def _publish_flac(temp_path, target):
+    # Windows rename fails if the destination exists. On POSIX use an exclusive link.
+    if os.name == 'nt':
+        os.rename(temp_path, target)
+    else:
+        os.link(temp_path, target)
+
+
+def _identity(path):
+    info = os.stat(path)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+_RECYCLE_LOCK = Lock()
+
+
+def _riff_info(stream, chunk, tags):
+    names = {b'INAM': 'title', b'IART': 'artist', b'IPRD': 'album', b'ITRK': 'tracknumber',
+             b'ICMT': 'comment', b'ICRD': 'date', b'IGNR': 'genre', b'ISFT': 'encodedby',
+             b'ICOP': 'copyright'}
+    stream.seek(chunk.data_offset)
+    end = chunk.data_offset + chunk.data_size
+    if stream.read(4) != b'INFO':
+        return
+    while stream.tell() < end:
+        key, size = struct.unpack('<4sI', stream.read(8))
+        if size > 1048576 or stream.tell() + size > end:
+            return
+        raw = stream.read(size).rstrip(b'\0')
+        if size % 2:
+            stream.read(1)
+        if key not in names:
+            continue
+        tags.setdefault(names[key], []).append(raw.decode('utf-8'))
+
+
+def _stream_matches(source, target):
+    """Read stream headers only. Never decode the FLAC or scan its tags here."""
+    from mutagen.wave import WaveStreamInfo
+    from mutagen.aiff import AIFFInfo
+    from mutagen.flac import StreamInfo
+
+    reader = WaveStreamInfo if source.lower().endswith('.wav') else AIFFInfo
+    with open(source, 'rb') as stream:
+        info = reader(stream)
+    with open(target, 'rb') as stream:
+        if stream.read(4) != b'fLaC':
+            return False
+        block = stream.read(4)
+        if len(block) != 4 or block[0] & 127 or block[1:] != bytes((0, 0, 34)):
+            return False
+        result = StreamInfo(stream)
+    return (info.channels == result.channels and info.sample_rate == result.sample_rate
+            and round(info.length * info.sample_rate) == result.total_samples
+            and info.bits_per_sample <= result.bits_per_sample)
+
+
+def _copy_metadata(source, target):
+    """Best-effort tag transfer for standalone conversions."""
+    from mutagen.wave import WAVE
+    from mutagen.aiff import AIFF
+    from mutagen._riff import RiffFile
+    from mutagen.flac import FLAC, Picture
+    wav = source.lower().endswith('.wav')
+    audio = (WAVE if wav else AIFF)(source)
+    tags = {}
+    if wav:
+        with open(source, 'rb') as stream:
+            for chunk in RiffFile(stream).root.subchunks():
+                if chunk.id.lower() == 'list':
+                    _riff_info(stream, chunk, tags)
+    if not audio.tags and not tags:
+        return
+    fields = {'TIT2':'title', 'TPE1':'artist', 'TPE2':'albumartist', 'TALB':'album',
+              'TRCK':'tracknumber', 'TPOS':'discnumber', 'TCON':'genre', 'TDRC':'date',
+              'TCOM':'composer', 'TCOP':'copyright', 'USLT':'unsyncedlyrics'}
+    pictures = []
+    for frame in (audio.tags or {}).values():
+        key = fields.get(frame.FrameID)
+        if frame.FrameID == 'APIC':
+            picture = Picture()
+            for attr in ('mime', 'type', 'desc', 'data'):
+                setattr(picture, attr, getattr(frame, attr))
+            pictures.append(picture)
+            continue
+        if frame.FrameID == 'SYLT' and frame.format == 2:
+            key = 'lyrics'
+            values = ['\n'.join(f'[{ms//60000:02}:{ms//1000%60:02}.{ms%1000:03}]{text}'
+                                for text, ms in frame.text)]
+        elif key:
+            values = [frame.text] if isinstance(frame.text, str) else list(map(str, frame.text))
+        elif frame.FrameID == 'TXXX' and frame.desc.isascii() and '=' not in frame.desc and frame.desc:
+            key = frame.desc.lower()
+            if key in fields.values() or key == 'lyrics':
+                key = 'id3_txxx_' + key
+            values = list(map(str, frame.text))
+        else:
+            continue
+        tags.setdefault(key, []).extend(values)
+    if 'unsyncedlyrics' in tags:
+        tags.setdefault('lyrics', tags['unsyncedlyrics'])
+    if not tags and not pictures:
+        return
+    result = FLAC(target)
+    for key, values in tags.items():
+        result[key] = values
+    if pictures:
+        result.clear_pictures()
+        for picture in pictures:
+            result.add_picture(picture)
+    result.save()
+
+
 def convert_to_flac(
         source: str,
         *,
@@ -225,6 +345,9 @@ def convert_to_flac(
         compression_level: int = 5,
         delete_source: bool = True,
         log: Callable[[str], None] | None = None,
+        recycle_source=None,
+        copy_tags=True,
+        skipped=None,
 ) -> str | None:
     """将单个音频文件转为 FLAC，成功返回输出路径。"""
     if not os.path.isfile(source):
@@ -233,20 +356,21 @@ def convert_to_flac(
     target = base + '.flac'
     if os.path.normcase(source) == os.path.normcase(target):
         return None
-    if os.path.exists(target):
-        try:
-            if os.path.getsize(target) > 0:
-                if log:
-                    log(f'目标已存在，跳过转换："{os.path.normpath(target)}"')
-                return target
-            os.remove(target)
-            if log:
-                log(f'发现空目标文件，已删除并重新转换："{os.path.normpath(target)}"')
-        except OSError:
-            if log:
-                log(f'目标已存在，跳过转换："{os.path.normpath(target)}"')
-            return target
+    file_safety.require_plain(source)
+    file_safety.require_plain(target)
+    if os.path.lexists(target):
+        valid = False
+        if os.path.isfile(target):
+            with open(target, 'rb') as existing:
+                valid = existing.read(4) == b'fLaC'
+        if log:
+            label = '目标已存在，保留源文件，跳过' if valid else '已有目标无效，已保留源文件和目标'
+            log(f'{label}："{target}"')
+        if valid and skipped is not None:
+            skipped.append(target)
+        return target if valid else None
 
+    original = _identity(source)
     temp_dir = os.path.dirname(source) or '.'
     fd, temp_path = tempfile.mkstemp(suffix='.flac', dir=temp_dir)
     os.close(fd)
@@ -303,12 +427,51 @@ def convert_to_flac(
 
         if not ok:
             return None
-        # 临时文件与目标文件位于同一目录，先原子提交转换结果。提交失败时源文件
-        # 仍然存在，finally 只会清理未提交的临时文件，不会造成源、目标双丢失。
-        os.replace(temp_path, target)
+        file_safety.require_plain(source)
+        with open(temp_path, 'rb') as encoded_file:
+            if encoded_file.read(4) != b'fLaC':
+                return None
+        source = os.fspath(source)
+        if copy_tags:
+            try:
+                _copy_metadata(source, temp_path)
+            except Exception as err:
+                if log:
+                    log(f'无法迁移部分标签：{err}')
+        complete = True
         if delete_source:
             try:
-                os.remove(source)
+                complete = _stream_matches(source, temp_path)
+            except Exception:
+                complete = False
+        encoded = _identity(temp_path)
+        if not encoded[2] or original != _identity(source):
+            if log:
+                log(f'源文件发生变化或转换结果为空，已保留源文件：{source}')
+            return None
+        try:
+            _publish_flac(temp_path, target)
+        except FileExistsError:
+            if log:
+                log(f'目标已被其他任务创建，已保留源文件：{source}')
+            return None
+        if delete_source:
+            file_safety.require_plain(source)
+            file_safety.require_plain(target)
+            if encoded != _identity(target) or original != _identity(source):
+                if log:
+                    log(f'提交期间文件发生变化，已保留源文件：{source}')
+                return None
+            try:
+                if not complete or file_safety.has_extra_streams(source) or os.stat(source).st_nlink != 1:
+                    if log:
+                        log(f'音频参数不匹配、存在附加数据流或硬链接，已保留源文件：{source}')
+                elif recycle_source:
+                    with _RECYCLE_LOCK:
+                        if original != _identity(source) or encoded != _identity(target) or not recycle_source(source):
+                            raise OSError('回收源文件失败或文件已变化')
+                else:
+                    os.remove(source)
             except OSError as err:
                 if log:
                     log(
@@ -331,6 +494,11 @@ def convert_work_folder(
         config: ConvertConfig | dict,
         *,
         log: Callable[[str], None] | None = None,
+        recycle_source=None,
+        pending_files=None,
+        copy_tags=True,
+        skipped=None,
+        tools=None,
 ) -> tuple[int, int]:
     """转换作品目录内全部可转换文件，返回 (成功数, 总数)。"""
     if isinstance(config, dict):
@@ -349,18 +517,29 @@ def convert_work_folder(
     else:
         cfg = config
 
-    flac_bin = resolve_flac(cfg.flac_path)
-    ffmpeg_bin = resolve_ffmpeg_fallback(cfg.ffmpeg_fallback_path)
+    flac_bin, ffmpeg_bin = tools or (
+        resolve_flac(cfg.flac_path), resolve_ffmpeg_fallback(cfg.ffmpeg_fallback_path))
     if not flac_bin:
         if log:
-            log('未找到 flac。请运行 build.py 打包内置版本，或在 config.yaml 的 audio_convert.flac_path 指定路径')
+            log('未找到 flac。请运行 prototype-gpui/build.ps1 打包内置版本，或在 config.yaml 的 audio_convert.flac_path 指定路径')
         return 0, 0
 
-    files = find_convertible_files(root, cfg.source_extensions)
+    files = pending_files if pending_files is not None else find_convertible_files(root, cfg.source_extensions)
     if not files:
         return 0, 0
 
-    needs_ffmpeg = any(_needs_ffmpeg_for_source(path) for path in files)
+    total = len(files)
+    targets = Counter(os.path.normcase(os.path.splitext(path)[0]) for path in files)
+    conflicts = [path for path in files if targets[os.path.normcase(os.path.splitext(path)[0])] > 1]
+    if conflicts:
+        if log:
+            log('多个源文件对应同一 FLAC，已保留并跳过：' + ' | '.join(conflicts))
+        blocked = set(conflicts)
+        files = [path for path in files if path not in blocked]
+        if not files:
+            return 0, total
+
+    needs_ffmpeg = not tools and not ffmpeg_bin and any(_needs_ffmpeg_for_source(path) for path in files)
     if needs_ffmpeg and not ffmpeg_bin and log:
         log(
             '目录内存在 flac 不支持的 WAV（如 32-bit float），'
@@ -371,7 +550,6 @@ def convert_work_folder(
     workers = min(_clamp_workers(cfg.max_workers), len(files))
     log_lock = Lock()
     safe_log = _thread_safe_log(log, log_lock)
-    ok = 0
 
     def _convert_one(path: str) -> bool:
         return convert_to_flac(
@@ -380,24 +558,13 @@ def convert_work_folder(
             ffmpeg=ffmpeg_bin,
             compression_level=cfg.flac_compression,
             delete_source=cfg.delete_source,
+            recycle_source=recycle_source,
+            copy_tags=copy_tags,
+            skipped=skipped,
             log=safe_log,
         ) is not None
 
-    if workers <= 1:
-        for path in files:
-            if _convert_one(path):
-                ok += 1
-        return ok, len(files)
-
-    if log:
+    if workers > 1 and log:
         log(f'并行转flac：{len(files)} 个文件，{workers} 线程')
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_convert_one, path) for path in files]
-        for future in as_completed(futures):
-            try:
-                if future.result():
-                    ok += 1
-            except Exception as err:
-                if safe_log:
-                    safe_log(f'转flac线程异常：{err}')
-    return ok, len(files)
+    ok = sum(process_files(files, workers, _convert_one, safe_log, '转flac'))
+    return ok, total

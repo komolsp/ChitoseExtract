@@ -27,8 +27,8 @@ If checkOnly Then command = command & " --check"
 exitCode = shell.Run(command, 0, True)
 
 If exitCode <> 0 And Not checkOnly Then
-    MsgBox "The program failed to start. See:" & vbCrLf & _
-           fso.BuildPath(appDir, "startup_error.log"), _
+    MsgBox "Build the GPUI application first:" & vbCrLf & _
+           fso.BuildPath(appDir, "prototype-gpui\build.ps1"), _
            vbCritical, "ChitoseExtract"
 End If
 

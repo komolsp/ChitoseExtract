@@ -1,0 +1,11 @@
+pub const WHITE: u32 = 0xffffff;
+pub const SURFACE: u32 = 0xfffdfc;
+pub const INK: u32 = 0x483727;
+pub const LINE: u32 = 0xece3df;
+pub const GOLD_BORDER: u32 = 0xdfc18c;
+pub const GOLD_WASH: u32 = 0xfffbf2;
+pub const GOLD_ACCENT: u32 = 0xb48a44;
+pub const PINK: u32 = 0xffd9e8;
+pub const PINK_HOVER: u32 = 0xffcde2;
+pub const PINK_ACTIVE: u32 = 0xf6bcd5;
+pub const PINK_SELECTION: u32 = 0xffe7f1;

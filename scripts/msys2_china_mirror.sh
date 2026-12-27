@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 将 MSYS2 pacman 切换为国内镜像（清华 / 中科大 / 北外），加速依赖下载。
-# 在 MSYS2 任意终端（建议 UCRT64）执行：
-#   bash /e/tool/Prekikoeru-KM.v1.0/源码/scripts/msys2_china_mirror.sh
+# 在 MSYS2 终端（建议 UCRT64）的项目根目录执行：
+#   bash scripts/msys2_china_mirror.sh
 #
 # 切换后执行：
 #   pacman -Syy

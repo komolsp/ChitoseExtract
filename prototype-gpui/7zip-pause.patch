@@ -1,0 +1,129 @@
+diff --git a/CPP/7zip/UI/Console/ExtractCallbackConsole.cpp b/CPP/7zip/UI/Console/ExtractCallbackConsole.cpp
+index b127631..bfb4969 100644
+--- a/CPP/7zip/UI/Console/ExtractCallbackConsole.cpp
++++ b/CPP/7zip/UI/Console/ExtractCallbackConsole.cpp
+@@ -27,9 +27,123 @@ using namespace NWindows;
+ using namespace NFile;
+ using namespace NDir;
+ 
++#ifdef _WIN32
++// Run-wide state shared with ChitoseExtract. One active acknowledgement per
++// console process, regardless of how many decoder threads report progress.
++class CChitosePause
++{
++  struct CState
++  {
++    LONG Requested;
++    LONG Active;
++    LONG Waiting;
++  };
++
++  HANDLE _run;
++  HANDLE _mapping;
++  CState *_state;
++  LONG _acknowledged;
++  HRESULT _status;
++
++  CChitosePause(const CChitosePause &);
++  void operator=(const CChitosePause &);
++
++public:
++  CChitosePause(): _run(NULL), _mapping(NULL), _state(NULL), _acknowledged(0), _status(S_OK)
++  {
++    wchar_t name[160];
++    const DWORD size = ::GetEnvironmentVariableW(L"CHITOSE_7Z_PAUSE", name, 144);
++    if (size == 0)
++      return;
++    if (size >= 144)
++    {
++      _status = E_INVALIDARG;
++      return;
++    }
++    lstrcpyW(name + size, L"-run");
++    _run = ::OpenEventW(SYNCHRONIZE, FALSE, name);
++    if (!_run)
++    {
++      _status = HRESULT_FROM_WIN32(::GetLastError());
++      return;
++    }
++    lstrcpyW(name + size, L"-state");
++    _mapping = ::OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
++    if (!_mapping)
++    {
++      _status = HRESULT_FROM_WIN32(::GetLastError());
++      return;
++    }
++    _state = (CState *)::MapViewOfFile(_mapping, FILE_MAP_WRITE, 0, 0, sizeof(CState));
++    if (!_state)
++    {
++      _status = HRESULT_FROM_WIN32(::GetLastError());
++      return;
++    }
++    ::InterlockedIncrement(&_state->Active);
++  }
++
++  ~CChitosePause()
++  {
++    if (_state)
++    {
++      ::InterlockedDecrement(&_state->Active);
++      ::UnmapViewOfFile(_state);
++    }
++    if (_mapping)
++      ::CloseHandle(_mapping);
++    if (_run)
++      ::CloseHandle(_run);
++  }
++
++  bool IsRequested() const
++  {
++    return *static_cast<volatile LONG *>(&_state->Requested) != 0;
++  }
++
++  HRESULT Check()
++  {
++    if (!_state || !IsRequested())
++      return _status;
++
++    const bool owner = ::InterlockedCompareExchange(&_acknowledged, 1, 0) == 0;
++    if (owner)
++      ::InterlockedIncrement(&_state->Waiting);
++    HRESULT result = S_OK;
++    while (IsRequested())
++    {
++      const DWORD wait = ::WaitForSingleObject(_run, 250);
++      if (NConsoleClose::TestBreakSignal())
++      {
++        result = E_ABORT;
++        break;
++      }
++      if (wait == WAIT_FAILED)
++      {
++        result = HRESULT_FROM_WIN32(::GetLastError());
++        break;
++      }
++    }
++    if (owner)
++    {
++      ::InterlockedDecrement(&_state->Waiting);
++      ::InterlockedExchange(&_acknowledged, 0);
++    }
++    return result;
++  }
++};
++#endif
++
+ static HRESULT CheckBreak2()
+ {
+-  return NConsoleClose::TestBreakSignal() ? E_ABORT : S_OK;
++  if (NConsoleClose::TestBreakSignal())
++    return E_ABORT;
++  #ifdef _WIN32
++  static CChitosePause pause;
++  return pause.Check();
++  #else
++  return S_OK;
++  #endif
+ }
+ 
+ static const char * const kError = "ERROR: ";

@@ -51,6 +51,44 @@ class TestResolveEditionWorkno(unittest.TestCase):
 
 
 class TestScraperLocalizedMetadata(unittest.TestCase):
+    def test_simplified_fallback_order(self):
+        from unittest.mock import patch
+        from requests.exceptions import HTTPError
+        from scraper.locale import Locale
+        from scraper.scraper import Scraper
+        from scraper.rjcode_locales import metadata_needs_locale_refresh
+
+        ja, cn, tw = 'RJ000001', 'RJ000002', 'RJ000003'
+        langs = {ja: 'JPN', cn: 'CHI_HANS', tw: 'CHI_HANT'}
+        for available, failed, expected, locale in (
+            ([ja, tw, cn], [], cn, 'zh_cn'),
+            ([ja, tw], [], tw, 'zh_tw'),
+            ([ja, cn, tw], [cn], tw, 'zh_tw'),
+            ([ja, cn, tw], [cn, tw], ja, 'ja_jp'),
+            ([ja], [], ja, 'ja_jp'),
+        ):
+            def fetch(code):
+                if code in failed:
+                    raise HTTPError()
+                return dict(workno=code, work_name=langs[code], maker_id=code, maker_name=code,
+                            regist_date='2026-01-01', series_name='', series_id='', age_category=3,
+                            genres=[{'name': code}], creaters={}, image_main={'url': '//example.org/a'},
+                            options=langs[code], translation_info=({'original_workno': ja} if code != ja else {}),
+                            language_editions=[dict(workno=k, lang=langs[k]) for k in available])
+
+            scraper = Scraper(Locale.zh_cn, sleep_interval=0)
+            with self.subTest(available=available, failed=failed), patch.object(
+                    scraper, '_Scraper__request_product_api', side_effect=fetch) as request:
+                result = scraper.scrape_metadata(ja)
+                self.assertEqual(result['work_name'], langs[expected])
+                self.assertEqual(result['tags'], [expected])
+                self.assertEqual(result['maker_id'], ja)
+                self.assertEqual(result['metadata_source_locale'], locale)
+                self.assertEqual(request.call_count, len(available))
+                self.assertFalse(metadata_needs_locale_refresh(result, scraper_locale='zh_cn'))
+                del result['metadata_source_locale']
+                self.assertTrue(metadata_needs_locale_refresh(result, scraper_locale='zh_cn'))
+
     def test_japanese_rj_with_zh_cn_uses_chinese_title(self):
         from scraper.scraper import Scraper
         from scraper.locale import Locale

@@ -15,6 +15,27 @@ from seven_z_driver import (
 
 
 class SevenZProbeTests(unittest.TestCase):
+    def test_plain_7z_reuses_empty_password_listing(self):
+        from unzipper import Unzipper
+        from zip import Zip
+
+        engine = Unzipper(mock.Mock(), None)
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = os.path.join(tmp, 'RJ01789812.7z')
+            with open(os.path.join(tmp, 'inner.zip'), 'wb') as source:
+                source.write(b'plain')
+            subprocess.run([engine.driver.location_path, 'a', archive, 'inner.zip'],
+                           cwd=tmp, check=True, capture_output=True)
+            item = Zip(archive, ['candidate'], recognition=engine.recognize_path(archive))
+            with mock.patch('seven_z_driver.subprocess.Popen', wraps=subprocess.Popen) as launch:
+                self.assertTrue(engine.load_namelist(item))
+            self.assertEqual(launch.call_count, 1)
+            self.assertIn('-p', launch.call_args.args[0])
+            self.assertEqual(item.file_list, ['inner.zip'])
+            self.assertEqual(item.namelist_password(), '')
+            self.assertIn('candidate', item.pw_list)
+            self.assertNotIn('plain_listing', item.password_probe_info)
+
     def test_decode_7z_text_prefers_utf8_for_unicode_filenames(self):
         text = '【音声】中文标题・日本語ファイル.mp3'
 
@@ -51,6 +72,7 @@ class SevenZProbeTests(unittest.TestCase):
             proc = mock.MagicMock()
             proc.communicate.return_value = (b'No files to process\r\n', b'')
             proc.returncode = 0
+            proc.__enter__.return_value = proc
             popen.return_value = proc
 
             with self.assertRaises(NoFile2ProcessError):
@@ -149,14 +171,14 @@ class SevenZProbeTests(unittest.TestCase):
         self.assertFalse(result['content_encrypted_solid'])
         self.assertFalse(result['listable_without_password'])
 
-    def test_probe_non_solid_rj01620216_shape(self):
+    def test_probe_non_solid_nested_zip_shape(self):
         slt_output = (
-            'Path = RJ01620216.7z\n'
+            'Path = RJ01990001.7z\n'
             'Method = Copy 7zAES\n'
             'Solid = -\n'
             'Blocks = 1\n'
             '----------\n'
-            'Path = RJ01620216.zip\n'
+            'Path = RJ01990001.zip\n'
             'Size = 3775660497\n'
             'Method = Copy 7zAES:19\n'
             'Encrypted = +\n'
@@ -164,8 +186,8 @@ class SevenZProbeTests(unittest.TestCase):
         result = self._run_probe(
             slt_output,
             [
-                (['RJ01620216.zip'], {'encrypted': True}),
-                (['RJ01620216.zip'], {'encrypted': True}),
+                (['RJ01990001.zip'], {'encrypted': True}),
+                (['RJ01990001.zip'], {'encrypted': True}),
             ],
         )
         self.assertTrue(result['content_encrypted_solid'])

@@ -182,6 +182,9 @@ EXTENSION_ONLY_DIR_NAME_PATTERNS: dict[str, tuple[str, ...]] = {
 DEFAULT_FILTER_RULES: dict[str, bool] = {
     rule['id']: bool(rule.get('default', True)) for rule in FILTER_RULES
 }
+FOLDER_ONLY_PATTERNS = frozenset(
+    pattern for rule in FILTER_RULES if rule['id'] == 'no_se_folder' for pattern in rule['patterns']
+)
 
 _ALL_PRESET_PATTERNS: frozenset[str] = frozenset(
     pattern for rule in FILTER_RULES for pattern in rule['patterns']
@@ -358,3 +361,65 @@ def build_filter_keywords(
             if keyword and keyword not in keywords:
                 keywords.append(keyword)
     return keywords
+
+
+def _normalize_terms(terms, label: str, *, suffix: bool = False) -> list[str]:
+    if not isinstance(terms, list) or any(
+        not isinstance(term, str) or '\n' in term or '\r' in term for term in terms
+    ):
+        raise ValueError(f'{label}的匹配项必须逐行填写')
+    unique = {}
+    for term in terms:
+        term = term.strip()
+        if not term:
+            continue
+        if suffix:
+            term = term if term.startswith('.') else '.' + term
+            if not term.strip('.') or re.search(r'[\\/:*?"<>|]', term):
+                raise ValueError(f'{label}的文件后缀无效：{term}')
+        unique.setdefault(term.lower(), term)
+    return list(unique.values())
+
+
+def normalize_filter_extensions(appended, custom) -> dict:
+    if not isinstance(appended, dict) or any(key not in FILTER_RULE_IDS for key in appended):
+        raise ValueError('追加关键词必须对应现有过滤规则')
+    if not isinstance(custom, list):
+        raise ValueError('自定义过滤规则必须是列表')
+    keywords = {}
+    for rule_id, terms in appended.items():
+        normalized = _normalize_terms(terms, _rule_by_id(rule_id)['label'])
+        if normalized:
+            keywords[rule_id] = normalized
+
+    rules = []
+    for index, row in enumerate(custom, 1):
+        label = f'自定义规则 {index}'
+        if not isinstance(row, dict) or type(row.get('enabled')) is not bool:
+            raise ValueError(f'{label}的启用状态无效')
+        name = row.get('name')
+        if not isinstance(name, str) or not name.strip() or '\n' in name or '\r' in name:
+            raise ValueError(f'请填写{label}的名称')
+        kind = row.get('kind')
+        if kind not in ('keyword', 'suffix'):
+            raise ValueError(f'{label}的匹配方式无效')
+        terms = _normalize_terms(row.get('terms'), f'规则「{name.strip()}」', suffix=kind == 'suffix')
+        if not terms:
+            raise ValueError(f'请为规则「{name.strip()}」填写至少一个匹配项')
+        rules.append({'name': name.strip(), 'enabled': row['enabled'], 'kind': kind, 'terms': terms})
+    return {'appended_keywords': keywords, 'custom_rules': rules}
+
+
+def compile_user_filter_patterns(enabled_rules: dict[str, bool], extensions: dict):
+    for rule_id, terms in extensions['appended_keywords'].items():
+        if enabled_rules.get(rule_id, False):
+            label = _rule_by_id(rule_id)['label']
+            for term in terms:
+                yield re.compile(re.escape(term), re.IGNORECASE), f'{label} · {term}', True
+
+    for rule in extensions['custom_rules']:
+        if rule['enabled']:
+            is_keyword = rule['kind'] == 'keyword'
+            for term in rule['terms']:
+                pattern = re.escape(term) + ('' if is_keyword else r'\Z')
+                yield re.compile(pattern, re.IGNORECASE), f'{rule["name"]} · {term}', is_keyword

@@ -253,6 +253,14 @@ def accept_volume_group(
         return False
 
     first = _part_one_path(volumes)
+    if (first and re.search(r'\.part0*1\.exe$', first, re.I)
+            and _is_unambiguous_rar_part_group(volumes)
+            and all(p == first or p.lower().endswith('.rar') for p in volumes)):
+        # WinRAR SFX has a PE stub before the archive. Never run the stub.
+        from file_type_detection import inspect_path
+        detected = inspect_path(first, deep=True)
+        if detected.kind == 'embedded' and detected.format == 'rar':
+            return True
     if not first or not _first_volume_has_magic(first):
         return False
 

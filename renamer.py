@@ -5,6 +5,8 @@ import os
 import re
 import sys
 import ctypes
+import file_safety
+import tempfile
 from pathlib import Path
 from datetime import datetime
 
@@ -55,7 +57,12 @@ def _get_logger():
     return logger
 
 
-from scraper.rjcode_locales import RJCODE_DISPLAY_LOCALES, normalize_display_locales, normalize_workno
+from scraper.rjcode_locales import (
+    RJCODE_DISPLAY_LOCALES, RJCODE_TEMPLATE_FIELDS, normalize_display_locales, normalize_workno,
+)
+
+
+_RJCODE_TOKEN_RE = re.compile(rf'(?<![a-z_])(rjcode|{"|".join(RJCODE_TEMPLATE_FIELDS)})(?![a-z_])')
 
 
 def detect_rjcode_wrap_style(template: str) -> str:
@@ -195,17 +202,21 @@ class Renamer(object):
         maker_name = self.__format_filename_str(metadata['maker_name'])
         series_name = self.__format_filename_str(metadata['series_name'])
 
-        new_name = template.replace('work_name', work_name)
-        new_name = new_name.replace('maker_id', metadata['maker_id'])
-        new_name = new_name.replace('maker_name', maker_name)
+        new_name = template
         if 'rjcode' in template:
-            rjcode_str = format_rjcode_replacement(
+            by_locale = metadata.get('rjcodes_by_locale') or {}
+            rjcodes = {key: normalize_workno(by_locale.get(locale)) or ''
+                       for key, locale in RJCODE_TEMPLATE_FIELDS.items()}
+            rjcodes['rjcode'] = format_rjcode_replacement(
                 metadata,
                 display_locales=self.__rjcode_display_locales,
                 delimiter=self.__delimiter,
                 wrap_style=detect_rjcode_wrap_style(template),
             )
-            new_name = new_name.replace('rjcode', rjcode_str)
+            new_name = _RJCODE_TOKEN_RE.sub(lambda token: rjcodes[token.group(1)], template)
+        new_name = new_name.replace('work_name', work_name)
+        new_name = new_name.replace('maker_id', metadata['maker_id'])
+        new_name = new_name.replace('maker_name', maker_name)
         if 'age_cat' in template:
             if self.__age_cat_ignore_r18 and metadata['age_category'] == 'R18':
                 new_name = new_name.replace('age_cat', "")
@@ -374,6 +385,9 @@ class Renamer(object):
 
             # 重命名文件夹
             new_basename = self.__compile_new_name(metadata).rstrip(' .')
+            if not new_basename:
+                Renamer.logger.warning(f'[{rjcode}] -> 命名模板生成的名称为空，保留原文件夹名')
+                continue
             new_folder_path = os.path.join(dirname, new_basename) if self.__mode == 'RENAME' else os.path.join(self.__move_root, new_basename)
             try:
                 if self.__mode == 'MOVE':
@@ -432,7 +446,7 @@ class Renamer(object):
             # 修改封面
             if self.__make_folder_icon:
                 try:
-                    icon_name, _ = Renamer.changeIcon(self, rjcode, metadata['cover_url'], new_folder_path)  # 修改封面
+                    Renamer.changeIcon(self, rjcode, metadata['cover_url'], new_folder_path)  # 修改封面
                 except RequestException as err:
                     Renamer.__handle_request_exception(rjcode, '下载封面图', err)  # 下载封面图失败
                     continue
@@ -490,6 +504,51 @@ class Renamer(object):
         )
 
     @staticmethod
+    def _set_icon_reference(name, icon_name):
+        path = Path(name)
+        file_safety.require_plain(path)
+        original = path.read_bytes() if path.exists() else None
+        content = Renamer._desktop_ini_content(icon_name)
+        if original:
+            encoding = 'utf-16' if original.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+            try:
+                text = original.decode(encoding)
+            except UnicodeError as error:
+                raise OSError('无法安全更新现有 desktop.ini，已保留原件') from error
+            lines = text.splitlines()
+            section = next((i for i, line in enumerate(lines)
+                            if line.strip().lower() == '[.shellclassinfo]'), None)
+            if section is None:
+                lines.extend(['[.ShellClassInfo]', f'IconResource={icon_name},0'])
+            else:
+                end = next((i for i in range(section+1, len(lines))
+                            if lines[i].lstrip().startswith('[')), len(lines))
+                lines[section+1:end] = [f'IconResource={icon_name},0'] + [
+                    line for line in lines[section+1:end]
+                    if line.partition('=')[0].strip().lower() != 'iconresource']
+            content = '\r\n'.join(lines) + '\r\n'
+            if content == text:
+                return
+            if '@folder-icon-' not in text:
+                backup = path.with_name('desktop.ini.chitose-backup')
+                if not backup.exists() or backup.read_bytes() != original:
+                    with backup.open('xb') as out:
+                        out.write(original)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            tmp = Path(out.name)
+        try:
+            tmp.write_bytes(content.encode('utf-16'))
+            if original is None:
+                tmp.rename(path)
+            elif path.read_bytes() == original:
+                file_ops.clear_shell_folder_attributes(str(path))
+                tmp.replace(path)
+            else:
+                raise OSError('desktop.ini 已变化，保留原件')
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    @staticmethod
     def _repair_folder_custom_icon(folder_path: str) -> bool:
         """文件夹重命名后，重写 desktop.ini 并刷新自定义图标。"""
         if sys.platform != 'win32' or not os.path.isdir(folder_path):
@@ -508,10 +567,7 @@ class Renamer(object):
         icon_path = os.path.join(folder_path, icon_name)
 
         file_ops.clear_shell_folder_attributes(folder_path)
-        if os.path.exists(ini_file_path):
-            file_ops.clear_shell_folder_attributes(ini_file_path)
-        with open(ini_file_path, 'w', encoding='utf-16') as inifile:
-            inifile.write(Renamer._desktop_ini_content(icon_name))
+        Renamer._set_icon_reference(ini_file_path, icon_name)
 
         hidden_system = (win32con.FILE_ATTRIBUTE_HIDDEN
                          | win32con.FILE_ATTRIBUTE_SYSTEM)
@@ -531,13 +587,22 @@ class Renamer(object):
         if sys.platform == 'win32':
             file_ops.clear_shell_folder_attributes(icon_dir)
 
-        icon_name, jpg_name = self.__scraper.scrape_icon(
-            rjcode, cover_url, icon_dir, force=True)
-
-        if os.path.exists(ini_file_path) and sys.platform == 'win32':
-            file_ops.clear_shell_folder_attributes(ini_file_path)
-        with open(ini_file_path, 'w', encoding='utf-16') as inifile:
-            inifile.write(Renamer._desktop_ini_content(icon_name))
+        file_safety.require_plain(icon_dir)
+        with tempfile.TemporaryDirectory(dir=icon_dir, prefix='.chitose-icon-') as scratch:
+            icon_name, jpg_name = self.__scraper.scrape_icon(
+                rjcode, cover_url, scratch, force=True)
+            icon = Path(icon_dir, icon_name)
+            file_safety.require_plain(icon)
+            generated = Path(scratch, icon_name)
+            if icon.exists() and icon.read_bytes() != generated.read_bytes():
+                icon = icon.with_name(f'{icon.stem}-{os.urandom(4).hex()}.ico')
+            if not icon.exists():
+                generated.rename(icon)
+            icon_name, icon_path = icon.name, str(icon)
+            jpg = Path(icon_dir, jpg_name)
+            if not self.__remove_jpg_file and not os.path.lexists(jpg):
+                Path(scratch, jpg_name).rename(jpg)
+        Renamer._set_icon_reference(ini_file_path, icon_name)
 
         if sys.platform == 'win32':
             hidden_system = (win32con.FILE_ATTRIBUTE_HIDDEN
@@ -550,10 +615,5 @@ class Renamer(object):
             Renamer._refresh_shell_icon(icon_dir)
 
         Renamer.logger.info(f'[{rjcode}] -> 修改封面成功："{icon_name}"')
-
-        if self.__remove_jpg_file:
-            # 删除 .jpg 文件
-            jpg_path = Path(os.path.join(icon_dir, jpg_name))
-            jpg_path.unlink(missing_ok=True)
 
         return icon_name, jpg_name

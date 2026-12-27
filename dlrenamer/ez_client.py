@@ -11,7 +11,7 @@ from renamer import Renamer, RenameDuplicateError
 import file_ops
 import pk_logger
 from dlrenamer.runner import create_renamer_from_dict
-from template_field_list import finalize_folder_name, resolve_rename_template
+from template_logic import finalize_folder_name, resolve_rename_template
 
 
 def _config_digest(config: dict) -> str:
@@ -39,7 +39,6 @@ class ez_client:
         file_handler = pk_logger.SafeRotatingFileHandler('log.txt', 'a', 1240 * 1240 * 5, 3, encoding='utf-8')
         file_handler.setFormatter(pk_logger.default_formatter)
         Renamer.logger.addHandler(file_handler)
-        pk_logger.attach_gui_handler(Renamer.logger)
 
         ez_client._logger_configured = True
 

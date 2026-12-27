@@ -1,17 +1,18 @@
-"""分卷重命名（rename 失败时 copy+delete）。"""
+"""分卷重命名（冲突或失败时保留源文件）。"""
 
 from __future__ import annotations
 
 import os
 import re
-import shutil
 
 import pk_logger
 
-_logger = pk_logger.Pk_logger('file_ops_logger', 'log.txt').add_log_handler().get_logger()
+_logger = pk_logger.Pk_logger('file_ops_logger', 'log.txt').get_logger()
 
 # 规范化后的路径 -> 拖入时的原始路径
 _rename_registry: dict[str, str] = {}
+# Reverse only our own completed renames, never guess a sibling by directory.
+_restored: dict[str, tuple[str, int, int]] = {}
 
 
 def unique_dest_path(dirname: str, new_name: str) -> str:
@@ -37,69 +38,34 @@ def unique_dest_path(dirname: str, new_name: str) -> str:
         suffix_no += 1
 
 
-def _safe_copy_replace(src: str, dest: str) -> bool:
-    """copy+delete 回退：dest 已存在或复制后大小不一致时不删除 src。"""
-    if os.path.normcase(src) == os.path.normcase(dest):
-        return True
-    if os.path.exists(dest):
-        return False
-    try:
-        src_size = os.path.getsize(src)
-    except OSError:
-        return False
-    try:
-        shutil.copy2(src, dest)
-    except OSError as err:
-        _logger.debug('分卷复制替换失败 [{}] -> [{}]: {}'.format(src, dest, err))
-        return False
-    try:
-        if os.path.getsize(dest) != src_size:
-            try:
-                os.remove(dest)
-            except OSError:
-                pass
-            return False
-        os.remove(src)
-        return True
-    except OSError as err:
-        _logger.debug('复制后删除源文件失败 [{}]: {}'.format(src, err))
-        try:
-            os.remove(dest)
-        except OSError:
-            pass
-        return False
-
-
 def safe_rename(src: str, dest: str) -> bool:
-    """移动 / 改名；目标已存在时拒绝覆盖。
-
-    os.replace 在 Windows 上会静默覆盖已存在的 dest，而同文件的
-    _safe_copy_replace 明确拒绝覆盖（注释写着「dest 已存在时不删除 src」），
-    两者语义必须一致：浏览器重复下载产生的 X.zip(1) 不应该顶掉 X.zip，
-    被覆盖的内容既进不了回收站也没有日志。
-    """
+    """Volume renames are local. Never overwrite a competing download."""
+    import file_safety
     if os.path.normcase(src) == os.path.normcase(dest):
         return True
-    if os.path.exists(dest):
-        _logger.warning('分卷改名目标已存在，放弃改名以免覆盖：[{}] -> [{}]'.format(src, dest))
-        return False
     try:
-        os.replace(src, dest)
+        file_safety.require_plain(src)
+        file_safety.require_plain(dest)
+        if os.path.lexists(dest):
+            return False
+        os.rename(src, dest)
         return True
-    except OSError:
-        pass
-    return _safe_copy_replace(src, dest)
+    except OSError as err:
+        _logger.warning('分卷改名失败，已保留原文件：%s', err)
+        return False
 
 
 def _register_rename(new_path: str, old_path: str):
     new_key = os.path.normcase(new_path)
     old_key = os.path.normcase(old_path)
     original = _rename_registry.pop(old_key, old_path)
+    _restored.pop(new_key, None)
     _rename_registry[new_key] = original
 
 
 def clear_rename_registry():
     _rename_registry.clear()
+    _restored.clear()
 
 
 def current_path_for_drag(path: str) -> str | None:
@@ -117,20 +83,16 @@ def current_path_for_drag(path: str) -> str | None:
     return None
 
 
-def find_volume_anchor_in_directory(dirname: str) -> str | None:
-    """目录内任一分卷成员路径，用于 stale 路径失效后的重新聚组。"""
-    if not dirname:
-        return None
-    try:
-        names = os.listdir(dirname)
-    except OSError:
-        return None
-    from volume.resolver import VolumeResolver
-
-    for name in sorted(names):
-        path = os.path.join(dirname, name)
-        if os.path.isfile(path) and VolumeResolver.peek_volumes(path):
-            return path
+def _restored_volume(path):
+    entry = _restored.get(os.path.normcase(path))
+    if entry:
+        original, device, inode = entry
+        try:
+            info = os.stat(original)
+        except OSError:
+            return None
+        if (info.st_dev, info.st_ino) == (device, inode):
+            return original
     return None
 
 
@@ -141,23 +103,12 @@ def resolve_volume_paths_on_disk(volumes: list[str]) -> list[str]:
     if all(os.path.isfile(path) for path in volumes):
         return volumes
 
-    resolved: list[str] = []
-    for path in volumes:
-        current = current_path_for_drag(path)
-        if current and os.path.isfile(current):
-            resolved.append(current)
-        elif os.path.isfile(path):
-            resolved.append(path)
-        else:
-            resolved.append(path)
+    resolved = [current_path_for_drag(path) or path for path in volumes]
     if all(os.path.isfile(path) for path in resolved):
         return resolved
-
     anchor = next((path for path in resolved if os.path.isfile(path)), None)
     if not anchor:
-        anchor = find_volume_anchor_in_directory(
-            os.path.dirname(os.path.abspath(volumes[0])),
-        )
+        anchor = next((original for path in volumes if (original := _restored_volume(path))), None)
     if not anchor:
         return resolved
 
@@ -216,7 +167,9 @@ def restore_renamed_volumes(volumes: list[str]) -> list[str]:
         for path in volumes
     }
     restore_renames_in_directory(dirname)
-    return [originals.get(path) or path for path in volumes]
+    # An occupied original name can belong to an unrelated download.
+    return [path if os.path.normcase(path) in _rename_registry or os.path.isfile(path)
+            else originals[path] or path for path in volumes]
 
 
 def _restore_single(path: str) -> str:
@@ -234,6 +187,11 @@ def _restore_single(path: str) -> str:
         return path
     if safe_rename(path, original):
         _rename_registry.pop(key, None)
+        try:
+            stat = os.stat(original)
+            _restored[key] = (original, stat.st_dev, stat.st_ino)
+        except OSError:
+            _restored.pop(key, None)
         _logger.info('还原分卷原名[ {} ] -> [ {} ]'.format(path, original))
         return original
     _logger.warning('还原分卷原名失败，沿用现名：[{}]'.format(path))

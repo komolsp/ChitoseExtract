@@ -31,6 +31,9 @@ class _FakeTags:
     def clear(self):
         self.items.clear()
 
+    def getall(self, name):
+        return [item for item in self.items if type(item).__name__ == name]
+
     def __len__(self):
         return len(self.items)
 
@@ -69,7 +72,7 @@ class _FakeAudio:
     def add_tags(self):
         self.tags = _FakeTags()
 
-    def save(self):
+    def save(self, filething=None):
         type(self).saved_paths.append(self.path)
 
 
@@ -84,6 +87,14 @@ class _FakeFLAC(_FakeAudio):
     def __len__(self):
         # STREAMINFO 恒存在：这正是不该用 len() 判「有无标签」的原因。
         return 1 + len(self.tags) + len(self.pictures)
+
+    def __contains__(self, key):
+        return any(isinstance(item, str) and item.partition('=')[0].casefold() == key.casefold()
+                   for item in self.tags.items)
+
+    def __getitem__(self, key):
+        return [item.partition('=')[2] for item in self.tags.items
+                if isinstance(item, str) and item.partition('=')[0].casefold() == key.casefold()]
 
     def delete(self):
         self.pictures.clear()
@@ -114,7 +125,7 @@ def _install_mutagen_stub():
     mp3_mod.MP3 = _FakeMP3
     wave_mod.WAVE = _FakeWAVE
     id3_mod.ID3 = _FakeID3
-    for name in ('APIC', 'TALB', 'TCON', 'TDRC', 'TIT2', 'TPE1', 'TPE2', 'TXXX'):
+    for name in ('APIC', 'TALB', 'TCON', 'TDRC', 'TIT2', 'TPE1', 'TPE2', 'TXXX', 'USLT', 'SYLT'):
         setattr(id3_mod, name, type(name, (), {'__init__': lambda self, **kw: None}))
     mutagen.flac = flac_mod
     mutagen.id3 = id3_mod

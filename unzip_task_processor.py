@@ -137,8 +137,7 @@ class UnzipTaskProcessor:
             )
             return
 
-        dependencies.pre_filter(timeline)
-        # pre_filter/unzip 可能替换当前记录，必须提前保留实际 Zip 引用。
+        # Keep the original archive reference before extraction changes the record.
         active_zip = dependencies.pending_zip(timeline)
         parent_zip = timeline.get_current_record().output_file
         incremental_base = None
@@ -147,6 +146,7 @@ class UnzipTaskProcessor:
             source = timeline.records[0].input_file.path if timeline.records else None
             dependencies.refresh_zip_volumes(parent_zip, source)
             dependencies.prepare_zip_for_unzip(parent_zip)
+            dependencies.pre_filter(timeline)
             if dependencies.is_nested_archive(parent_zip):
                 incremental_base = dependencies.resolve_work_root_containing(
                     parent_zip.path,
@@ -190,6 +190,7 @@ class UnzipTaskProcessor:
                             label,
                             os.path.normpath(failed_zip.path or ''),
                         ),
+                        extra={'status_summary': True},
                     )
             return
 

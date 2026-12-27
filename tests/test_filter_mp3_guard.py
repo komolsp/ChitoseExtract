@@ -25,11 +25,14 @@ class TestExtensionOnlyFileTypeRules(unittest.TestCase):
     """整类文件规则只删匹配扩展名的文件；filter_dir 时处理匹配文件夹并上提其余文件。"""
 
     def setUp(self):
+        self.enterContext(mock.patch('filter._valid_lossless', return_value=True))
         self.tmp = tempfile.mkdtemp()
         self.root = os.path.join(self.tmp, '[RJ999]sample')
         mixed = os.path.join(self.root, '01_mp3')
         os.makedirs(mixed)
         open(os.path.join(mixed, 'a.mp3'), 'w', encoding='utf-8').close()
+        open(os.path.join(mixed, 'a.flac'), 'w', encoding='utf-8').close()
+        open(os.path.join(self.root, 'track.flac'), 'w', encoding='utf-8').close()
         open(os.path.join(mixed, 'b.flac'), 'w', encoding='utf-8').close()
         open(os.path.join(self.root, 'track.mp3'), 'w', encoding='utf-8').close()
         self.log = _Log()
@@ -67,6 +70,7 @@ class TestExtensionOnlyFileTypeRules(unittest.TestCase):
 
 class TestPostFilterWithFlac(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch('filter._valid_lossless', return_value=True))
         self.tmp = tempfile.mkdtemp()
         self.root = os.path.join(self.tmp, '[RJ999]sample')
         os.makedirs(os.path.join(self.root, '01_mp3'))
@@ -112,9 +116,7 @@ class TestPostFilterWithFlac(unittest.TestCase):
         ) as delete_mock:
             hit = self.flt.post_filter(only)
         self.assertTrue(hit)
-        delete_mock.assert_called_once()
-        deleted = delete_mock.call_args[0][0]
-        self.assertTrue(deleted.rstrip('\\/').endswith('01_mp3'))
+        delete_mock.assert_not_called()
         self.assertFalse(os.path.exists(os.path.join(only, '01_mp3')))
         self.assertTrue(os.path.exists(os.path.join(only, 'a.mp3')))
         self.assertTrue(os.path.exists(os.path.join(only, 'cover.jpg')))
@@ -136,7 +138,7 @@ class TestPostFilterWithFlac(unittest.TestCase):
         # 无 SE 文件夹整夹删除；MP3 文件夹删除并上提非过滤文件
         self.assertTrue(any(p.rstrip('\\/').endswith('03_効果音カット版') for p in deleted))
         self.assertTrue(any(p.rstrip('\\/').endswith('a.mp3') for p in deleted))
-        self.assertTrue(any(p.rstrip('\\/').endswith('01_mp3') for p in deleted))
+        self.assertFalse(any(p.rstrip('\\/').endswith('01_mp3') for p in deleted))
         under_cut = [p for p in deleted if '03_効果音カット版' in p and p.rstrip('\\/').endswith(('mp3', 'flac', 'jpg'))]
         self.assertEqual(under_cut, [])
 

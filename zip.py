@@ -13,14 +13,20 @@ class Zip(Archive):
                  volumes: list = None, recognition: ArchiveRecognition | None = None):
         super(Zip, self).__init__(file)
         self.recognition = recognition
+        # Assigned at discovery. A path inside a library is not proof of nesting.
+        self.queued_root: bool | None = None  # True for intake, False for discovered children
+        self.published_root = None
+        self.partial_error = None
         if recognition is not None:
             covered = recognition.covered
             format_type = recognition.format_type
             if recognition.volumes:
                 volumes = list(recognition.volumes)
         self.pw_list = []
+        # None means unfiltered. Keep the complete directory for password checks.
+        self.selected_members: frozenset[str] | None = None
         self.compression_ratio_info = {}
-        self.del_after_unzip = del_after_unzip
+        self.del_after_unzip = del_after_unzip and not (recognition and recognition.preserve_source)
         self.jap = jap
         self.covered = covered
         self.format_type = format_type
@@ -29,6 +35,8 @@ class Zip(Archive):
         self.namelist_scanned = False
         self.scan_fingerprint = None
         self.scan_password = None
+        self.preferred_passwords: tuple[str, ...] = ()
+        self.scan_preferred_passwords: tuple[str, ...] = ()
         self.extract_password_verified = False
         self.extract_verified_password = None
         self.extract_verification_fingerprint = None
@@ -37,11 +45,11 @@ class Zip(Archive):
 
     def _scan_fingerprint(self):
         paths = tuple(sorted(self.volumes or [self.path]))
-        stats: list[tuple[int, int]] = []
+        stats = []
         for path in paths:
             try:
                 stat = os.stat(path)
-                stats.append((stat.st_mtime_ns, stat.st_size))
+                stats.append((stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size))
             except OSError:
                 stats.append((0, 0))
         return (paths, tuple(stats))
@@ -49,6 +57,7 @@ class Zip(Archive):
     def mark_namelist_scanned(self, password=None):
         self.namelist_scanned = True
         self.scan_fingerprint = self._scan_fingerprint()
+        self.scan_preferred_passwords = self.preferred_passwords
         if password is not None:
             self.scan_password = password
 
@@ -198,24 +207,47 @@ class Zip(Archive):
         if self.filename and self.filename not in self.pw_list:
             self.pw_list.append(self.filename)
 
+    def prioritize_passwords(self, latest: tuple[str, ...]):
+        self.preferred_passwords = tuple(dict.fromkeys(
+            pw for pw in (self.note, *latest) if pw
+        ))
+        self.pw_list = list(dict.fromkeys((*self.preferred_passwords, *self.pw_list)))
+
     def set_note(self, note):
-        self.pw_list.insert(0, note)
+        stale = {self.note}
+        if self.note and self.RJ_code != self._base_rj:
+            stale.add(self.RJ_code)
+        super().set_note(note)
         self.invalidate_namelist_scan()
-        is_rj = self.RJ_code is not None
-        super(Zip, self).set_note(note)
-        if not is_rj and self.RJ_code:
-            self.pw_list.insert(0, self.RJ_code)
-            self.invalidate_namelist_scan()
+        self.invalidate_extract_password_verification()
+        self.preferred_passwords = tuple(p for p in self.preferred_passwords if p not in stale)
+        self.scan_preferred_passwords = ()
+        self.pw_list = list(dict.fromkeys(p for p in (
+            self.note, self.RJ_code, *(p for p in self.pw_list if p not in stale), self.filename
+        ) if p))
 
     def extend(self, old: Archive):
+        recognition = self.recognition
+        candidate = (self.namelist_password() if recognition and len(self.file_list) == 1
+                     and recognition.is_format('7z') else '')
+        fingerprint = self.scan_fingerprint
+
         if isinstance(old, Zip) and old.pw_list:
             for pw in reversed(old.pw_list[:3]):
                 if pw and pw not in self.pw_list:
                     self.pw_list.insert(0, pw)
             self.invalidate_namelist_scan()
-        if self.RJ_code is None and old.RJ_code:
-            self.RJ_code = old.RJ_code
+        inherited = getattr(old, '_base_rj', old.RJ_code) if old.note else old.RJ_code
+        if self.RJ_code is None and inherited:
+            self.RJ_code = inherited
             if self.RJ_code not in self.pw_list:
                 self.pw_list.insert(0, self.RJ_code)
         if old.note:
             self.set_note(old.note)
+        # Reuse only the directory, never promote a candidate to a verified password.
+        if (candidate and candidate == self.note and self.pw_list[:1] == [candidate]
+                and len(self.file_list) == 1 and recognition and self.is_format('7z') and not recognition.is_volume
+                and not self.requires_manual_password() and self.current_recognition() is recognition
+                and fingerprint == self._scan_fingerprint()):
+            self.prioritize_passwords(())
+            self.mark_namelist_scanned(candidate)

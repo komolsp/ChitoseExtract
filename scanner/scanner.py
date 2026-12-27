@@ -1,4 +1,5 @@
 import os
+import file_safety
 
 from scraper import Dlsite
 
@@ -11,6 +12,8 @@ class Scanner(object):
         """
         生成器。深层遍历所有含 rjcode 的文件夹
         """
+        if file_safety.is_link(root_path):
+            return
         if os.path.isdir(root_path):  # 检查是否是文件夹
             folder = os.path.basename(root_path)
             rjcode = Dlsite.parse_workno(folder, folder_path=root_path)

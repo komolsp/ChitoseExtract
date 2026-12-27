@@ -3,9 +3,9 @@ chardet
 requests
 Pillow
 pywin32
-windnd
 pydantic
 typing_extensions
 peewee
 mutagen
 pyzipper
+opencc-python-reimplemented==0.1.7

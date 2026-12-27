@@ -12,6 +12,7 @@ RJCODE_LOCALE_LABELS: dict[str, str] = {
     'zh_cn': '简',
     'zh_tw': '繁',
 }
+RJCODE_TEMPLATE_FIELDS = {f'rjcode_{locale}': locale for locale in RJCODE_DISPLAY_LOCALES}
 METADATA_SCHEMA_VERSION = 4
 
 _SCRAPER_LOCALE_TO_EDITION_LANG: dict[str, str] = {
@@ -153,6 +154,9 @@ def metadata_needs_locale_refresh(
         return True
     expected_locale = normalize_scraper_locale(scraper_locale)
     if expected_locale and metadata.get('scraper_locale') != expected_locale:
+        return True
+    # 旧简中缓存可能直接回退到了日版，无法从 RJ 列表推断实际使用的版本。
+    if expected_locale == 'zh_cn' and 'metadata_source_locale' not in metadata:
         return True
     return False
 

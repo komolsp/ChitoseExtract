@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, ContextManager
 
 from timeline import Record, Timeline
 from workflow_context import WorkflowState
+from workflow_pause import pause_checkpoint
 from zip import Zip
 
 
@@ -29,6 +31,7 @@ class UnzipExecutionDependencies:
     task_priority: TaskPriority
     logger: Any = None
     on_round_complete: QueueChanged | None = None
+    prepare_round: Callable[[list[Timeline]], ContextManager] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,54 +102,57 @@ class UnzipExecutor:
             rounds += 1
             pending.sort(key=dependencies.task_priority)
 
-            for timeline in pending:
-                active_zip = dependencies.pending_zip(timeline)
-                processed += 1
-                try:
-                    dependencies.process_timeline(timeline)
-                except Exception as err:
-                    if (
-                        isinstance(active_zip, Zip)
-                        and dependencies.recover_timeline(timeline, active_zip)
-                    ):
-                        if dependencies.logger:
-                            dependencies.logger.info(
-                                '外层解压遇内层加密项报错，已转入内层："{}"'.format(
-                                    os.path.normpath(active_zip.path or ''),
+            prepare_round = dependencies.prepare_round or (lambda _: nullcontext())
+            with prepare_round(pending):
+                for timeline in pending:
+                    pause_checkpoint()
+                    active_zip = dependencies.pending_zip(timeline)
+                    processed += 1
+                    try:
+                        dependencies.process_timeline(timeline)
+                    except Exception as err:
+                        if (
+                            isinstance(active_zip, Zip)
+                            and dependencies.recover_timeline(timeline, active_zip)
+                        ):
+                            if dependencies.logger:
+                                dependencies.logger.info(
+                                    '外层解压遇内层加密项报错，已转入内层："{}"'.format(
+                                        os.path.normpath(active_zip.path or ''),
+                                    ),
+                                )
+                            continue
+
+                        failed_zip = (
+                            active_zip
+                            if isinstance(active_zip, Zip)
+                            else timeline.get_current_record().output_file
+                        )
+                        if isinstance(failed_zip, Zip):
+                            timeline.add_record(
+                                Record(failed_zip, 'unzip_failed', failed_zip),
+                            )
+                        else:
+                            record = timeline.get_current_record()
+                            timeline.add_record(
+                                Record(
+                                    record.output_file,
+                                    'unzip_failed',
+                                    record.output_file,
                                 ),
                             )
-                        continue
-
-                    failed_zip = (
-                        active_zip
-                        if isinstance(active_zip, Zip)
-                        else timeline.get_current_record().output_file
-                    )
-                    if isinstance(failed_zip, Zip):
-                        timeline.add_record(
-                            Record(failed_zip, 'unzip_failed', failed_zip),
-                        )
-                    else:
-                        record = timeline.get_current_record()
-                        timeline.add_record(
-                            Record(
-                                record.output_file,
-                                'unzip_failed',
-                                record.output_file,
-                            ),
-                        )
-                    if dependencies.logger:
-                        dependencies.logger.error(
-                            '处理解压任务异常，已标记失败并继续其余任务: {}: {}'.format(
-                                getattr(
-                                    failed_zip,
-                                    'path',
-                                    timeline.get_current_path(),
+                        if dependencies.logger:
+                            dependencies.logger.error(
+                                '处理解压任务异常，已标记失败并继续其余任务: {}: {}'.format(
+                                    getattr(
+                                        failed_zip,
+                                        'path',
+                                        timeline.get_current_path(),
+                                    ),
+                                    err,
                                 ),
-                                err,
-                            ),
-                        )
-                        dependencies.logger.debug(traceback.format_exc())
+                            )
+                            dependencies.logger.debug(traceback.format_exc())
 
             if dependencies.on_round_complete:
                 dependencies.on_round_complete(self.state.timelines)

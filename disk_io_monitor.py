@@ -3,11 +3,6 @@ from __future__ import annotations
 import os
 import sys
 import threading
-import time
-
-# 速度数值固定宽度（等宽字体下对齐，容纳 "9999.9 MB/s"）
-SPEED_DISPLAY_WIDTH = 11
-
 
 def drive_letter(path: str) -> str | None:
     if not path:
@@ -27,25 +22,6 @@ def drives_from_paths(*paths: str) -> list[str]:
         if letter:
             drives.add(letter)
     return sorted(drives)
-
-
-def format_speed(bps: float) -> str:
-    if bps is None or bps <= 0:
-        return '0 B/s'
-    value = float(bps)
-    units = ('B/s', 'KB/s', 'MB/s', 'GB/s')
-    unit_idx = 0
-    while value >= 1024 and unit_idx < len(units) - 1:
-        value /= 1024
-        unit_idx += 1
-    if unit_idx == 0:
-        return f'{value:.0f} {units[unit_idx]}'
-    return f'{value:.1f} {units[unit_idx]}'
-
-
-def format_speed_display(bps: float) -> str:
-    """固定宽度的速度字符串，供界面等宽对齐。"""
-    return f'{format_speed(bps):>{SPEED_DISPLAY_WIDTH}}'
 
 
 class DiskSpeedMonitor:
@@ -96,7 +72,8 @@ class DiskSpeedMonitor:
                 )
 
             win32pdh.CollectQueryData(query)
-            time.sleep(self._interval)
+            if self._stop_event.wait(self._interval):
+                return
 
             while not self._stop_event.is_set():
                 win32pdh.CollectQueryData(query)
