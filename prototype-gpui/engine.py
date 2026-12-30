@@ -134,6 +134,11 @@ class Workflow:
         renamer_events.setLevel(logging.WARNING)
         logging.getLogger("Renamer").addHandler(renamer_events)
         self.runner.bind_runtime_services(logger_service=self.logger, progress_service=self)
+        import library_groups
+        library_groups.PROFILE = self.root
+        self.migrated_library = None
+        self.migration_error = None
+        self.category_rows = set()
 
     def build_pipeline(self, start, *, auto_next, workflow_steps):
         return self.config.build_run_pipeline(
@@ -143,8 +148,20 @@ class Workflow:
 
     def inspect(self):
         conf = self.config.Config()
+        if self.migrated_library != conf.output_path:
+            import library_groups
+            self.migrated_library = None
+            self.migration_error = None
+            try:
+                if Path(conf.output_path).is_dir():
+                    library_groups.migrate(conf.output_path, self.logger)
+                    self.migrated_library = conf.output_path
+            except Exception as exc:
+                self.migration_error = str(exc)
+                self.logger.error("分类索引迁移未完成，请检查数据库：%s", exc)
         emit("profile", path=str(self.root), output=conf.output_path,
              resource=conf.resource_path, recycle=conf.recycle_path, auto=conf.auto_next,
+             archive_group=conf.archive_group, archive_multi_cv=conf.archive_multi_cv,
              lyrics_target=conf.lyrics_target, subtitle_format_enabled=conf.subtitle_format_enabled,
              subtitle_script=conf.subtitle_script if conf.subtitle_script_enabled else "off",
              embed_lyrics=conf.audio_tag_config["embed_lyrics"])
@@ -159,7 +176,7 @@ class Workflow:
         Path("password.txt").touch(exist_ok=True)
         os.startfile("password.txt")
 
-    def add2lis(self, timelines):
+    def add2lis(self, timelines, link_results=None):
         groups = {}
         for timeline in timelines:
             key = self.timeline_ids.get(timeline)
@@ -176,8 +193,28 @@ class Workflow:
                 key = max(matches)[1]
                 self.timeline_ids[timeline] = key
             groups.setdefault(key, []).append(timeline)
+        pending = self.runner.pending_library_links()
         for key, group in groups.items():
             state, detail, failed = row_status(self.runner, group)
+            if key in self.category_rows:
+                state += f"（{len(group)} 部）"
+            if pending and not failed and any(t.get_current_path() and Path(t.get_current_path()) in pending
+                                              for t in group):
+                state = "待建立 CV 联接"
+            if link_results:
+                errors, renamed = [], []
+                for work, (issues, alternatives) in link_results.items():
+                    if any(t.get_current_path() and Path(t.get_current_path()).is_relative_to(work)
+                           for t in group):
+                        errors.extend(issues)
+                        renamed.extend(alternatives)
+                if renamed:
+                    state += "（联接已改名）"
+                    detail += " | 同名入口已保留，联接：" + "、".join(renamed)
+                if errors:
+                    state += "（CV 联接失败）"
+                    detail = "；".join(errors) + " | 实体已保留，解决冲突后重新添加归档 | " + detail
+                    failed = True
             emit("row", id=key, state=state, detail=detail, failed=failed)
 
     def report_file_recognition(self, timeline, source, findings):
@@ -284,7 +321,9 @@ class Workflow:
     def complete_step(self, step, next_step):
         self.report_stage("")
         if step != "recognize":
-            self.add2lis(self.runner.timelines)
+            # The orchestrator prunes completed timelines immediately after this callback.
+            results = self.runner.flush_library_links() if next_step is None else None
+            self.add2lis(self.runner.timelines, results)
         if next_step is None and step != 'recognize':
             self._remember_outputs(step)
 
@@ -365,6 +404,8 @@ class Workflow:
                 raise ValueError(error)
         self.auto = request["auto"]
         self.inspect()
+        if self.migration_error:
+            raise OSError(f'分类索引未就绪，已停止处理：{self.migration_error}')
         self.runner.reload()
         active_ids = {self.timeline_ids.get(timeline) for timeline in self.runner.timelines}
         for item in request["items"]:
@@ -378,14 +419,30 @@ class Workflow:
                     emit("row", id=key, state="失败", detail=f"找不到输入：{path}", failed=True)
                     continue
                 self.entries[key] = (path, note)
-                self.runner.create_timeline([str(path)])
+                try:
+                    import library_groups
+                    works = library_groups.selected_works(conf.output_path, path)
+                    if works is None:
+                        added = self.runner.create_timeline([str(path)])
+                    else:
+                        self.category_rows.add(key)
+                        added = self.runner.create_timeline(works)
+                    if not added:
+                        reason = "未找到可识别的实体作品，已排除联接" if works == [] else "作品已在任务队列中"
+                        emit("row", id=key, state="已跳过", detail=reason, failed=False)
+                        continue
+                except OSError as exc:
+                    self.entries.pop(key, None)
+                    emit("row", id=key, state="已跳过", detail=str(exc), failed=True)
+                    continue
             else:
                 if key not in active_ids:
                     self._continue_row(key, step)
                 if previous_note == note and key in active_ids:
                     continue
             self.entries[key] = (path, note)
-            if note or previous_note:
+            # Never apply a container's RJ override to all its children.
+            if (note or previous_note) and key not in self.category_rows:
                 for timeline in self.runner.timelines:
                     src = Path(timeline.records[0].input_file.path)
                     owner = self.timeline_ids.get(timeline)
@@ -433,8 +490,9 @@ class Workflow:
             self.runner.bind_runtime_services(unzip_service=unzipper)
             if resource is not None:
                 thread.start()
-            self.orchestrator.run(step, on_step_start=self.start_step,
-                                  on_step_complete=self.complete_step)
+            with self.runner.defer_library_links():
+                self.orchestrator.run(step, on_step_start=self.start_step,
+                                      on_step_complete=self.complete_step)
         finally:
             finished.set()
             if thread.is_alive():
@@ -448,6 +506,7 @@ class Workflow:
     def clear(self):
         self.runner.clear()
         self.entries.clear()
+        self.category_rows.clear()
         self.completed.clear()
         self.timeline_ids.clear()
         self.recognitions.clear()
@@ -574,6 +633,12 @@ def main():
                     service.clear()
                 elif command == "set_auto":
                     service.set_auto(request["auto"])
+                elif command == "set_archive_option":
+                    key = request["key"]
+                    if key not in ("archive_group", "archive_multi_cv"):
+                        raise ValueError("归档选项无效")
+                    desktop_settings.save({key: request["value"]}, None)
+                    service.inspect()
                 elif command == "set_lyrics_target":
                     target = request["target"]
                     if target not in ("lrc", "srt", "vtt"):

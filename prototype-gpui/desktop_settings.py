@@ -27,6 +27,9 @@ LANGUAGES = [
 
 SUBTITLE_FORMAT_CHOICES = [(fmt, fmt.upper()) for fmt in config.SUBTITLE_FORMATS]
 CHOICES = {
+    "archive_group": [("none", "不分类"), ("maker", "按社团名称"), ("cv", "按 CV 名称")],
+    "archive_multi_cv": [("junction", "首位实体，其余联接"), ("first", "仅首位"),
+                         ("combined", "名称组合"), ("multiple", "多人作品")],
     "scraper_locale": LANGUAGES,
     "subtitle_sources": SUBTITLE_FORMAT_CHOICES,
     "lyrics_target": SUBTITLE_FORMAT_CHOICES,
@@ -76,6 +79,8 @@ FIELDS = [
     ("工作流", "auto_next", "自动执行后续已勾选步骤", "check"),
     *(("工作流", f"workflow_steps.{step}", title, "check")
       for step, title in config.WORKFLOW_STEP_OPTIONS),
+    ("归档", "archive_group", "分类方式", "choice"),
+    ("归档", "archive_multi_cv", "多人 CV", "choice"),
     ("音频", "flac_compression", "FLAC 压缩等级（0–12）", "number"),
     ("音频", "flac_max_workers", "转 FLAC 并行线程数", "number"),
     ("音频", "subtitle_sources", "字幕来源格式", "multi_choice"),

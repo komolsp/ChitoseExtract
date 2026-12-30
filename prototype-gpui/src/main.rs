@@ -10,7 +10,7 @@ mod settings;
 mod shell_menu;
 mod status_gif;
 
-const APP_VERSION: &str = "2.0.1";
+const APP_VERSION: &str = "2.0.2";
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -22,6 +22,7 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu, PopupMenuItem},
     scroll::{ScrollableElement, Scrollbar, ScrollbarMode},
     table::{Column, DataTable, TableDelegate, TableEvent, TableState},
 };
@@ -229,6 +230,8 @@ struct Workspace {
     progress: String,
     status_error: Option<String>,
     auto: bool,
+    archive_group: String,
+    archive_multi_cv: String,
     lyrics_target: String,
     subtitle_format_enabled: bool,
     subtitle_script: String,
@@ -318,6 +321,8 @@ impl Workspace {
             progress: String::new(),
             status_error: None,
             auto: false,
+            archive_group: "none".into(),
+            archive_multi_cv: "junction".into(),
             lyrics_target: "lrc".into(),
             subtitle_format_enabled: true,
             subtitle_script: String::new(),
@@ -676,6 +681,8 @@ impl Workspace {
                 resource,
                 recycle,
                 auto,
+                archive_group,
+                archive_multi_cv,
                 lyrics_target,
                 subtitle_format_enabled,
                 subtitle_script,
@@ -685,6 +692,8 @@ impl Workspace {
                 self.run_path = Some(output);
                 self.resource = resource;
                 self.recycle = recycle;
+                self.archive_group = archive_group;
+                self.archive_multi_cv = archive_multi_cv;
                 if !lyrics_target.is_empty() {
                     self.lyrics_target = lyrics_target;
                 }
@@ -810,7 +819,7 @@ impl Workspace {
                         self.push_error(error);
                     }
                 }
-                Some("set_lyrics_target" | "set_embed_lyrics") => {
+                Some("set_archive_option" | "set_lyrics_target" | "set_embed_lyrics") => {
                     if let Some(error) = error {
                         self.push_error(error);
                         let _ = self.commands.try_send(Request::Inspect);
@@ -1154,6 +1163,50 @@ impl Render for Workspace {
                     .flex_col()
                     .gap_2()
                     .child(div().flex().flex_col().children(workflow_rows))
+                    .when(STEPS[self.step].0 == "archive", |group| {
+                        let choices = [("none", "不分类"), ("maker", "社团"), ("cv", "CV")];
+                        group.child(
+                            div().flex().items_center().justify_between()
+                                .children(choices.into_iter().map(|(value, label)| {
+                                    Button::new(value).label(label).w(px(65.))
+                                        .disabled(self.busy || profile.is_none())
+                                        .when(self.archive_group == value, Button::primary)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            if view.commands.try_send(Request::SetArchiveOption {
+                                                key: "archive_group", value,
+                                            }).is_ok() {
+                                                view.archive_group = value.into();
+                                                cx.notify();
+                                            }
+                                        }))
+                                }))
+                        ).when(self.archive_group == "cv", |group| {
+                            let policies = [("junction", "首位实体，其余联接"), ("first", "仅首位"),
+                                            ("combined", "名称组合"), ("multiple", "多人作品")];
+                            let current = policies.iter().find(|(key, _)| *key == self.archive_multi_cv)
+                                .map_or("选择处理方式", |(_, label)| *label);
+                            let owner = cx.weak_entity();
+                            group.child(div().text_sm().child("多人 CV"))
+                                .child(Button::new("archive-multi-cv").w_full()
+                                    .disabled(self.busy || profile.is_none())
+                                    .label(current).icon(IconName::ChevronDown)
+                                    .dropdown_menu(move |menu, _, _| {
+                                        policies.into_iter().fold(menu, |menu, (value, label)| {
+                                            let owner = owner.clone();
+                                            menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                                let _ = owner.update(cx, |view, cx| {
+                                                    if !view.busy && view.commands.try_send(Request::SetArchiveOption {
+                                                        key: "archive_multi_cv", value,
+                                                    }).is_ok() {
+                                                        view.archive_multi_cv = value.into();
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }))
+                                        })
+                                    }))
+                        })
+                    })
                     .when(STEPS[self.step].0 == "convert_lyrics", |group| {
                         if !self.subtitle_format_enabled {
                             let status = match self.subtitle_script.as_str() {

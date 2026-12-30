@@ -3,6 +3,7 @@ from __future__ import annotations
 import difflib
 import os
 import file_safety
+import library_groups
 import re
 import shutil
 import stat
@@ -1388,7 +1389,7 @@ def restore_rj_prefix(folder_path: str) -> tuple[str | None, str | None]:
 
 def restore_rj_in_library(library_root: str) -> list[tuple[str, str | None, str | None]]:
     """
-    扫描音声库顶层文件夹，为缺失 RJ 前缀的作品恢复 [RJ] 前缀。
+    扫描音声库平铺和分类中的实体作品，恢复缺失的 [RJ] 前缀。
     返回 [(原路径, 新路径或 None, 错误信息或 None), ...]
     """
     results: list[tuple[str, str | None, str | None]] = []
@@ -1396,15 +1397,14 @@ def restore_rj_in_library(library_root: str) -> list[tuple[str, str | None, str 
         return results
 
     try:
-        entries = os.listdir(library_root)
+        entries = list(library_groups.work_folders(library_root))
     except OSError as err:
         logger.error(f'无法读取音声库目录：{library_root}: {err}')
         return results
 
-    for name in sorted(entries):
-        folder_path = os.path.join(library_root, name)
-        if not is_dir_path(folder_path):
-            continue
+    for folder in sorted(entries):
+        folder_path = str(folder)
+        name = folder.name
         if has_prefixed_rj_in_text(name.rstrip(' .')):
             continue
         new_path, error = restore_rj_prefix(folder_path)

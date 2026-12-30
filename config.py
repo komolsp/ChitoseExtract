@@ -33,6 +33,8 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     'subtitle_script': 't2s',
     'logical_deletion': True,
     'flatten_wrappers': True,
+    'archive_group': 'none',
+    'archive_multi_cv': 'junction',
     'del_after_unzip': False,
     'del_after_reunzip': True,
     'auto_next': True,
@@ -368,6 +370,9 @@ class Config:
         self.resource_path = (path_section.get('resource') or '').strip()
         self.recycle_path = str(path_section['recycle']).strip()
         self.logical_deletion = raw['logical_deletion']
+        self.archive_group = raw['archive_group'] if raw['archive_group'] in ('maker', 'cv') else 'none'
+        self.archive_multi_cv = raw['archive_multi_cv'] if raw['archive_multi_cv'] in (
+            'first', 'combined', 'multiple', 'junction') else 'first'
         self.flatten_wrappers = raw['flatten_wrappers']
         self.del_after_unzip = raw['del_after_unzip']
         filter_section = raw.get('filter') or {}
@@ -469,7 +474,7 @@ def save_settings(updates: dict) -> tuple[bool, str | None]:
             path_section['recycle'] = _normalize_config_path(updates['recycle_path'])
 
         for key in ('logical_deletion', 'del_after_unzip', 'del_after_reunzip', 'auto_next',
-                    'flatten_wrappers',
+                    'flatten_wrappers', 'archive_group', 'archive_multi_cv',
                     'max_thread', 'lyrics_target', 'subtitle_sources', 'subtitle_recycle_source',
                     'subtitle_script', *_SCRIPT_FLAGS):
             if key in updates:

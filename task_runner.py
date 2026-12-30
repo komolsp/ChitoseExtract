@@ -3,6 +3,7 @@ from __future__ import annotations
 import stat
 import os
 import file_safety
+import library_groups
 from pathlib import Path
 import re
 import shutil
@@ -681,7 +682,7 @@ def _is_container_or_library_root(path: str | None) -> bool:
     if not path:
         return True
     norm = os.path.normpath(path)
-    if _is_drive_or_shallow_root(norm):
+    if _is_drive_or_shallow_root(norm) or library_groups.is_category(norm):
         return True
     if not conf:
         return False
@@ -803,6 +804,10 @@ def _remap_work_root(old_root: str, new_root: str):
     new_norm = os.path.normpath(new_root)
     if os.path.normcase(old_norm) == os.path.normcase(new_norm):
         return
+    if _pending_links is not None and old_norm in _pending_links:
+        _pending_links[new_norm] = _pending_links.pop(old_norm)
+    elif library_groups.is_category(os.path.dirname(new_norm)) and os.path.dirname(old_norm) == os.path.dirname(new_norm):
+        _sync_links(new_norm)
     workflow_context.state.remap_work_root(old_norm, new_norm)
     for timeline in timelines:
         for record in timeline.records:
@@ -834,23 +839,14 @@ def _locate_relocated_work_root(target_path: str) -> str | None:
         if not file_ops.is_dir_path(root):
             continue
         try:
-            names = os.listdir(root)
+            folders = list(library_groups.work_folders(root))
         except OSError:
             continue
-        for name in names:
-            candidate = os.path.join(root, name)
-            if not file_ops.is_dir_path(candidate):
-                continue
-            if os.path.normcase(name) == os.path.normcase(basename):
-                return candidate
-            if rj and file_ops.parse_rj_code(name) == rj:
-                return candidate
-        for name in names:
-            if not name.startswith(basename):
-                continue
-            candidate = os.path.join(root, name)
-            if file_ops.is_dir_path(candidate):
-                return candidate
+        for matches in ([p for p in folders if os.path.normcase(p.name) == os.path.normcase(basename)],
+                        [p for p in folders if rj and file_ops.parse_rj_code(p.name) == rj],
+                        [p for p in folders if p.name.startswith(basename)]):
+            if matches:
+                return str(matches[0]) if len(matches) == 1 else None
     return None
 
 
@@ -2492,7 +2488,7 @@ def archive_loop():
         if _pending_unzip_under_work_root(root):
             continue
         flattened_roots.add(root_key)
-        if file_ops.is_dir_path(root):
+        if file_ops.is_dir_path(root) and not _returning_to_root(root):
             _flatten_work_root(root)
     processed_roots: set[str] = set()
     for timeline in timelines:
@@ -2519,6 +2515,8 @@ def archive_loop():
         processed_roots.add(root_key)
         try:
             archived_path = archive(timeline)
+            if archived_path:
+                processed_roots.add(_work_root_key(archived_path))
             if (
                 archived_path is None
                 and timeline.get_current_record().ops != 'archive_failed'
@@ -2642,6 +2640,12 @@ def _work_root_path(path: str | None, *, allow_external: bool = False) -> str | 
         if not parts or parts[0] == '..':
             return None
         work_root = os.path.join(output, parts[0])
+        if library_groups.is_category(work_root):
+            if len(parts) < 2:
+                return None
+            work_root = os.path.join(work_root, parts[1])
+            if file_safety.is_link(work_root):
+                return None
         if os.path.normcase(work_root) == os.path.normcase(output):
             return None
         return work_root
@@ -2811,6 +2815,117 @@ def _move_to_resource_library(work_path: str) -> str | None:
     return new_path
 
 
+_pending_links = None
+
+
+def _sync_links(work, names=None):
+    if _pending_links is not None:
+        if names is not None or work not in _pending_links:
+            _pending_links[work] = names
+        return
+    return _apply_links(work, names)
+
+
+def _apply_links(work, names):
+    try:
+        return library_groups.sync(conf, work, names, logger)
+    except Exception as err:
+        if logger:
+            logger.warning('联接维护失败，实体已保留，请重新归档：%s', err)
+        return [f'{work}：{err}'], []
+
+
+def pending_library_links():
+    return {Path(work) for work, names in (_pending_links or {}).items() if names}
+
+
+def flush_library_links():
+    results = {}
+    if _pending_links:
+        pending = _pending_links.copy()
+        _pending_links.clear()
+        for work, names in pending.items():
+            result = _apply_links(work, names)
+            if result and any(result):
+                results[Path(work)] = result
+    return results
+
+
+@contextmanager
+def defer_library_links():
+    """Publish aliases only once all steps have finished changing the work."""
+    global _pending_links
+    _pending_links = {}
+    try:
+        yield
+    finally:
+        pending, _pending_links = _pending_links, None
+        for work, names in pending.items():
+            _sync_links(work, names)
+
+
+def _group_work(work_path, rj):
+    settings = getattr(conf, 'renamer_config', None) or {}
+    try:
+        metadata = get_shared_scraper(settings).scrape_metadata(rj) or {}
+    except Exception as err:
+        if logger:
+            logger.warning('分类刮削失败 [%s]，归入未分类：%s', rj, err)
+        metadata = {}
+    names = library_groups.groups(metadata, conf.archive_group,
+                                  getattr(conf, 'archive_multi_cv', 'junction'),
+                                  settings.get('renamer_illegal_character_to_full_width_flag', True))
+    source = Path(work_path).absolute()
+    group = Path(conf.output_path).absolute() / names[0]
+    if group.is_relative_to(source):
+        raise OSError(f'分类目标位于作品内：{group}')
+    group = library_groups.category(conf, names[0])
+    if source.parent == group:
+        result = work_path
+    else:
+        dest = group / _preferred_work_root_basename(work_path)
+        if dest.parent != group or dest == source:
+            raise OSError(f'分类目标无效：{dest}')
+        library_groups.release_destination(conf.output_path, source, dest)
+        if os.path.lexists(dest):
+            raise FileExistsError(f'分类目标已存在，保留原作品：{dest}')
+        try:
+            result = _move_into_library(work_path, str(group))
+        except file_ops.SourceCleanupPending as err:
+            _sync_links(err.target, names[1:])
+            raise
+        if not result:
+            return None
+        _remap_work_root(work_path, result)
+        result = _flatten_work_root(result)
+    _sync_links(result, names[1:])
+    if logger:
+        logger.info('已分类归档 [%s]：%s', rj, result)
+    return result
+
+
+def _returning_to_root(path):
+    return (getattr(conf, 'archive_group', None) == 'none'
+            and library_groups.grouped_work(conf.output_path, path))
+
+
+def _archive_identified(path, rj, classify):
+    if classify and getattr(conf, 'archive_group', 'none') in ('maker', 'cv'):
+        return _group_work(path, rj)
+    if classify and _returning_to_root(path):
+        moved = library_groups.return_to_root(conf.output_path, path)
+        _remap_work_root(path, moved)
+        _sync_links(moved, [])
+        if logger:
+            logger.info('已移回音声库根目录 [%s]：%s → %s', rj, path, moved)
+        return moved
+    if (classify and getattr(conf, 'archive_group', None) == 'none'
+            and Path(path).absolute().parent == Path(conf.output_path).absolute()):
+        # Retry an interrupted cleanup without ever moving a flat work again.
+        _sync_links(path, [])
+    return _move_to_audio_library(path)
+
+
 def _move_to_audio_library(work_path: str, *, identified_rj: bool = True) -> str | None:
     """识别到 RJ 后，将就地解压的作品文件夹移入音声库（output）。
 
@@ -2868,13 +2983,13 @@ def insert_rj(timeline: Timeline):
 @Log_AOP
 @Timeline_AOP
 def archive(timeline: Timeline):
-    return _relocate_work_to_library(timeline)
+    return _relocate_work_to_library(timeline, classify=True)
 
 
-def _relocate_work_to_library(timeline: Timeline):
+def _relocate_work_to_library(timeline: Timeline, *, classify=False):
     # Re-checking the RJ during filter/rename does not clean the old source.
     try:
-        return _relocate_work(timeline)
+        return _relocate_work(timeline, classify=classify)
     except file_ops.SourceCleanupPending as err:
         timeline.move_cleanup_pending = True
         _remap_work_root(err.source, err.target)
@@ -2883,7 +2998,7 @@ def _relocate_work_to_library(timeline: Timeline):
         return err.target
 
 
-def _relocate_work(timeline: Timeline):
+def _relocate_work(timeline: Timeline, *, classify=False):
     """识别 RJ 并将作品移入音声库；未识别则移入资源库。"""
     current_path = timeline.get_current_path()
     if not current_path:
@@ -2924,9 +3039,13 @@ def _relocate_work(timeline: Timeline):
     basename = _preferred_work_root_basename(target_path).rstrip(' .')
     basename_code = file_ops.parse_rj_code(basename, allow_bare=False)
     if basename_code and file_ops.rj_match_source(basename, basename_code) == 'prefixed':
-        return _move_to_audio_library(target_path)
+        return _archive_identified(target_path, basename_code, classify)
 
     rj = _find_rj_for_timeline(timeline)
+    if classify and _returning_to_root(target_path):
+        if not rj:
+            raise OSError(f'未确认作品编号，保留分类内原目录：{target_path}')
+        return _archive_identified(target_path, rj.upper(), classify)
     if not rj:
         logger.warning(f'未在解压内容中找到 RJ 号：{target_path}')
         return _move_to_resource_library(target_path)
@@ -2936,18 +3055,18 @@ def _relocate_work(timeline: Timeline):
     new_basename = f'[{rj}]{basename}'
     new_path = os.path.join(dirname, new_basename)
     if os.path.normcase(target_path) == os.path.normcase(new_path):
-        return _move_to_audio_library(target_path)
+        return _archive_identified(target_path, rj, classify)
     if file_ops.path_exists(new_path):
         logger.warning(
             f'RJ 目标文件夹已存在，跳过插入 RJ 重命名（保留原文件夹）：{new_path}'
         )
-        return _move_to_audio_library(target_path)
+        return _archive_identified(target_path, rj, classify)
     if not file_ops.safe_rename_path(target_path, new_path):
         logger.error(f'插入 RJ 重命名失败: {target_path} -> {new_path}')
         return None
     _remap_work_root(target_path, new_path)
     logger.info(' 从内容中发现 RJ 号 [{}]，重命名文件夹'.format(rj))
-    return _move_to_audio_library(new_path)
+    return _archive_identified(new_path, rj, classify)
 
 
 def _mark_rename_duplicate(timeline: Timeline, err: RenameDuplicateError):
@@ -3330,6 +3449,9 @@ def rename_loop():
             seen_roots.add(new_root_key)
             # 立即同步影子时间线；延迟到循环结束会让下一条旧任务误报重命名失败。
             _remap_work_root(rename_root, new_root)
+            if root_key == new_root_key and library_groups.is_category(os.path.dirname(new_root)):
+                # Cover-only updates leave the work path unchanged.
+                _sync_links(new_root)
         elif (
             timeline.get_current_record().ops not in ('rename_failed', 'rename_duplicate')
             and not _timeline_step_succeeded(timeline, 'rename')
@@ -3788,6 +3910,13 @@ def create_timeline(files):
     added = 0
     for file in files:
         file_safety.require_plain(file)
+        if (library_groups.is_category(file)
+                or Path(file).name.lower() in library_groups.MANAGEMENT_FILES
+                or (conf and getattr(conf, 'output_path', None)
+                    and Path(file) == Path(conf.output_path)
+                    and any(library_groups.is_category(item) for item in Path(file).iterdir()
+                            if not file_safety.is_link(item)))):
+            raise OSError(f'请选中分类目录中的实体作品：{file}')
         if _is_path_queued(file):
             continue
         _prepare_user_rescan(file)
@@ -3828,6 +3957,8 @@ def delete_file(file_path, *, force_recycle=False) -> bool:
     recycle = force_recycle or conf.logical_deletion
     try:
         file_safety.require_plain(file_path)
+        if library_groups.is_category(file_path) or Path(file_path).name.lower() in library_groups.MANAGEMENT_FILES:
+            raise OSError(f'禁止删除分类目录或管理文件：{file_path}')
         if os.path.isdir(file_path):
             file_safety.require_tree(file_path)
         if recycle:
@@ -3895,6 +4026,7 @@ def restore_rj_in_library(library_root: str | None = None) -> dict[str, list]:
     for old_path, new_path, error in rows:
         if new_path and os.path.normcase(old_path) != os.path.normcase(new_path):
             restored.append((old_path, new_path))
+            _sync_links(new_path)
             if logger:
                 logger.info(
                     '已恢复 RJ 前缀："{}" -> "{}"'.format(

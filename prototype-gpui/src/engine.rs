@@ -117,6 +117,10 @@ pub enum Request {
     SetAuto {
         auto: bool,
     },
+    SetArchiveOption {
+        key: &'static str,
+        value: &'static str,
+    },
     SetLyricsTarget {
         target: &'static str,
     },
@@ -163,6 +167,10 @@ pub enum Event {
         resource: PathBuf,
         recycle: PathBuf,
         auto: bool,
+        #[serde(default)]
+        archive_group: String,
+        #[serde(default)]
+        archive_multi_cv: String,
         #[serde(default)]
         lyrics_target: String,
         subtitle_format_enabled: Option<bool>,

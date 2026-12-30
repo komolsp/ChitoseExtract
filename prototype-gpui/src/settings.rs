@@ -659,12 +659,26 @@ impl Render for SettingsEditor {
         };
         let format_enabled = enabled("subtitle_format_enabled");
         let script_enabled = enabled("subtitle_script_enabled");
+        let archive_option = |key: &str| {
+            self.data.fields.iter().find(|field| field.key == key)
+                .and_then(|field| field.value.as_str()).unwrap_or_default()
+        };
+        let by_cv = archive_option("archive_group") == "cv";
+        let preview = match archive_option("archive_group") {
+            "maker" => "音声库 ／ 社团名称 ／ 作品文件夹",
+            "cv" => match archive_option("archive_multi_cv") {
+                "combined" => "音声库 ／ CV 甲、CV 乙 ／ 作品文件夹",
+                "multiple" => "音声库 ／ 多人作品 ／ 作品文件夹",
+                _ => "音声库 ／ CV 甲 ／ 作品文件夹",
+            },
+            _ => "音声库 ／ 作品文件夹",
+        };
         let fields = self
             .data
             .fields
             .iter()
             .enumerate()
-            .filter(|(_, field)| field.section == self.section)
+            .filter(|(_, field)| field.section == self.section && (by_cv || field.key != "archive_multi_cv"))
             .map(|(index, field)| {
                 let label = field.label.clone();
                 let disabled = match field.key.as_str() {
@@ -759,7 +773,8 @@ impl Render for SettingsEditor {
                     .flex_shrink_0()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(230.)).child(label));
+                    .when(field.key == "archive_multi_cv", |row| row.flex_wrap())
+                    .child(div().w(px(if field.key.starts_with("archive_") { 130. } else { 230. })).child(label));
                 if field.kind == "choice" {
                     let choices = if field.choices.is_empty() {
                         &self.data.language_choices
@@ -845,6 +860,7 @@ impl Render for SettingsEditor {
                 div()
                     .flex()
                     .gap_2()
+                    .flex_wrap()
                     .children(sections.into_iter().enumerate().map(|(index, section)| {
                         let section = section.to_owned();
                         let selected = section == self.section;
@@ -873,6 +889,21 @@ impl Render for SettingsEditor {
                     .bg(rgb(if about.is_some() { status_gif::PANEL_COLOR } else { palette::WHITE }))
                     .when_some(about, |view, page| view.child(page))
                     .children(fields)
+                    .when(self.section == "归档", |page| {
+                        page.child(
+                            div().mt_2().p_3().rounded_md().bg(rgb(palette::GOLD_WASH))
+                                .flex().flex_col().gap_2()
+                                .child(format!("目录示例    {preview}"))
+                                .when(archive_option("archive_group") == "none", |card| {
+                                    card.child("归档时，选中的已分类作品会移回音声库根目录，并清理对应的程序联接。同名冲突会跳过。")
+                                })
+                                .when(by_cv && archive_option("archive_multi_cv") == "junction", |card| {
+                                    card.child("CV 甲存放实体，其余 CV 目录通过联接访问。删除联接内的文件也会删除实体文件。")
+                                })
+                        )
+                        .child(div().text_sm().text_color(theme.muted_foreground)
+                            .child("仅在执行归档时应用。更改设置不会自动移动已有作品。"))
+                    })
                     .when(self.section == "路径", |view| {
                         view.child(
                             Checkbox::new("explorer-context-menu")
